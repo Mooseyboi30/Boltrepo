@@ -1,0 +1,3253 @@
+--@name BOLT
+--@author Maxwell the cat
+--@shared
+
+-- Place near open ground. Press E on the processor or Shift+B for controls.
+-- Flashlight cycles Auto / On / Off. The Defense tab sets weapon and range.
+-- Use Paint to switch the shell, trim and sensor colors for everyone.
+-- Extended Wander explores up to 900 units from the owner.
+-- Mapwide Wander travels from place to place without an owner leash.
+-- The owner's HUD shows BOLT's direction and distance in Mapwide mode.
+-- Controls > Head camera while Mapwide is active. Shift+B exits the view.
+-- R toggles manual driving in the camera. W/S drive, A/D turn, Alt releases.
+-- Navmesh is optional and only reads existing map data.
+-- Shared voices send spoken text to a public TTS provider. Only Ask BOLT
+-- and private Local speech need the BOLT Voice helper on the owner's PC.
+-- Speech bubbles follow BOLT for nearby listeners. Local lines stay private.
+-- Ask BOLT and Nearby chat animate dots while waiting for LM Studio.
+-- Voice > Reactions cycles through quick lines, local AI responses and off.
+-- Voice > Nearby chat listens only to submitted public messages. Off by default.
+-- One physical chassis with spring suspension and visual articulated legs.
+-- Defense creates a Wiremod turret and pulses Shoot. Requires SENT spawning
+-- and Wire trigger permission. Live pellets can hit objects beyond the NPC.
+local V,A=Vector,Angle
+local up=V(0,0,1)
+local corners={{1,1},{-1,-1},{1,-1},{-1,1}}
+local function wrap(n) return (n+180)%360-180 end
+local function clamp(n,m) return math.max(-m,math.min(n,m)) end
+local function finite(n) return n>-math.huge and n<math.huge end
+local function validPoint(p) return finite(p.x) and finite(p.y) and finite(p.z) end
+-- Starfall's getNormalized divides by zero when the body turns in place.
+local function unit(v,fallback)
+    local len=v:getLength()
+    if len>0.00001 and finite(len) then return v/len end
+    return fallback or V(0,0,0)
+end
+local channel="bolt_pose"
+local mountHeight=15
+local weapons={
+    {name="Shotgun",ranges={260,520,780},length=25,damage=18,count=8,spread=0.045,
+        delay=1.05,kick=19,sound="weapons/shotgun/shotgun_fire6.wav"},
+    {name="SMG",ranges={400,800,1200},length=18,damage=14,count=1,spread=0.018,
+        delay=0.15,kick=3,sound="weapons/smg1/smg1_fire1.wav"},
+    {name="Marksman rifle",ranges={650,1300,1950},length=29,damage=90,count=1,spread=0.002,
+        delay=1.3,kick=22,sound="weapons/357/357_fire2.wav"}
+}
+local weaponId,rangeId,lampMode=1,2,0
+-- Shell, trim and sensor. Keep rubber, metal and warning lights consistent.
+local schemes={
+    {"Classic",  {255,194,19},{230,145,9}, {70,242,255}},
+    {"Arctic",   {232,241,249},{89,152,202},{36,196,255}},
+    {"Rescue",   {236,53,46},{252,226,190},{255,190,45}},
+    {"Midnight", {44,49,62},{104,115,139},{174,127,255}},
+    {"Lagoon",   {24,184,169},{12,92,105},{171,255,214}},
+    {"Ranger",   {107,132,78},{191,164,112},{255,210,68}},
+    {"Nebula",   {133,82,221},{72,48,139},{255,101,206}},
+    {"Blossom",  {255,145,181},{248,221,235},{99,236,255}},
+    {"Cobalt",   {32,101,237},{16,50,146},{255,232,22}},
+    {"Crimson",  {219,27,39},{123,12,28},{255,232,22}}
+}
+local schemeId=1
+
+-- Movement traces use the same collision exclusions as the body. Keep
+-- MASK.SHOT independent: a passable prop can still stop Wiremod bullets.
+local processor,handler=chip(),owner()
+local chassis,excluded=nil,{}
+local function blocksSpawn(e)
+    if e==processor or e==chassis then return false end
+    if not e or not e:isValid() then return true end
+    local index=e:entIndex()
+    if index==0 then return true end
+    return not excluded[index] and e:isSolid() and e:getCollisionGroup()~=COLLISION_GROUP.WORLD
+end
+local function blocksMotion(e)
+    return e~=handler and blocksSpawn(e)
+end
+
+-- Starfall exposes this chip's moving average, not the global headroom.
+-- Back off optional work before the chip uses a large share of its quota.
+local busy,budgetAt=false,0
+local function checkBudget(now)
+    if now<budgetAt then return end
+    budgetAt=now+0.25
+    local average=cpuAverage()
+    local limit=math.min(cpuMax()*0.25,0.00035)
+    busy=average>limit*(busy and 0.65 or 1)
+end
+
+local function speechText(message)
+    local n=math.min(200,#message)
+    while n>0 and n<#message and message:byte(n+1)>=128 and message:byte(n+1)<192 do n=n-1 end
+    return message:sub(1,n)
+end
+local function validWav(data)
+    return type(data)=="string" and #data>=44 and #data<=524288
+        and data:sub(1,4)=="RIFF" and data:sub(9,12)=="WAVE"
+end
+-- Match the TTS chips' command exclusions and *whisper* syntax. Keep
+-- detection within speaking distance so the sender can hear the answer.
+local function nearbyLine(raw,setting)
+    if setting==0 or not raw or raw=="" then return end
+    local line=speechText(raw)
+    local first,last=1,#line
+    local function trim()
+        while first<=last and line:byte(first)<=32 do first=first+1 end
+        while last>=first and line:byte(last)<=32 do last=last-1 end
+    end
+    trim()
+    local radius=1000
+    if first<last and line:byte(first)==42 and line:byte(last)==42 then
+        first,last,radius=first+1,last-1,300
+        trim()
+    end
+    if first>last then return end
+    line=line:sub(first,last)
+    local prefix=line:sub(1,1)
+    if prefix=="!" or prefix=="/" or prefix=="~" or prefix=="@" then return end
+    if setting==2 then
+        local lower=line:lower()
+        local i=lower:find("bolt",1,true)
+        while i do
+            local function word(b)
+                return b and ((b>=97 and b<=122) or (b>=48 and b<=57) or b==95)
+            end
+            if not word(lower:byte(i-1)) and not word(lower:byte(i+4)) then break end
+            i=lower:find("bolt",i+4,true)
+        end
+        if not i then return end
+    end
+    return line,radius
+end
+local listenMode=0
+if SERVER then
+    local mode=1
+    local roamGoal,roamAt,roamUntil=nil,0,0
+    local pos,yaw,pitch,roll=nil,0,0,0
+    local speed,vz,phase=0,0,0
+    local last,nextSend,nextUse,retry=timer.curtime(),0,0,0
+    local mins,maxs=V(-23,-23,-7),V(23,23,8)
+    local ignore=blocksMotion
+    local hull,attempted,reported
+    local rebuildAt=0
+    local pilot={expires=0,gas=0,turn=0}
+    local nav={enabled=false,status=0}
+    local flight,approach,jumpAfter=nil,false,0
+    local tripUntil,tripAfter,tripPitch,tripRoll=0,0,0,0
+    local pendingTrip,canTrip
+    local held,aloft=false,false
+    local sampleVelocity,sampleTime,planarVelocity
+    local nextFoot,nextVoice,footIndex=0,0,0
+    local nextAudioTest,bootAt=0,nil
+    local available,warnings={},{}
+    local function emitDog(name,level,pitchValue,volume)
+        if not pos then return 6 end
+        if not sound then return 7 end
+        if sound.canEmitSound and not sound.canEmitSound() then return 4 end
+        local path=name=="shotgun_cock" and
+            ("weapons/shotgun/"..name..".wav") or ("npc/dog/"..name..".wav")
+        if available[path]==nil and sound.exists then available[path]=sound.exists(path) end
+        if available[path]==false then return 3 end
+        -- Use the networked chassis as the spatial source. The simulated
+        -- version has no prop, so emit at the current world position instead.
+        if hull and hull:isValid() and hull.emitSound and hasPermission("entities.emitSound",hull) then
+            hull:emitSound(path,level,pitchValue,volume,0)
+            return 1
+        end
+        if sound.emitSound and hasPermission("sound.emitSound") then
+            sound.emitSound(path,pos,level,pitchValue,volume,0)
+            return 2
+        end
+        return 5
+    end
+    local function play(name,level,pitchValue,volume)
+        local ok,result=pcall(emitDog,name,level,pitchValue,volume)
+        local code=ok and result or 7
+        if code>2 and not warnings[code] then
+            warnings[code]=true
+            local reason=({[3]="Missing sound: "..name,[4]="Sound rate limit reached",
+                [5]="Sound permission denied",[6]="Waiting for chassis",[7]="Sound API unavailable"})[code]
+            if not ok then
+                reason=type(result)=="table" and (result.msg or result.message) or result
+            end
+            pcall(printConsole,"BOLT audio | "..string.sub(tostring(reason),1,140))
+        end
+        return code
+    end
+    local function footfall(running,landing)
+        footIndex=footIndex%4+1
+        local sample=running and "dog_footstep_run" or "dog_footstep"
+        play(sample..footIndex,landing and 80 or 74,landing and 104 or 112,landing and 0.85 or 0.52)
+        nextFoot=timer.curtime()+(landing and 0.32 or (running and 0.23 or 0.34))
+    end
+    local tuckAt,kickAt,landingAt,retryFlip=nil,nil,nil,0
+    local function resetFlip()
+        tuckAt,kickAt,landingAt=nil,nil,nil
+    end
+    local zero=V(0,0,0)
+    local function release()
+        held,aloft,sampleVelocity,planarVelocity=false,false,nil,nil
+        flight=nil
+        resetFlip()
+        if hull and hull:isValid() then hull:remove() end
+        hull,chassis,excluded=nil,nil,{}
+    end
+    hook.add("removed","bolt_body",release)
+    local function fallback()
+        release()
+        rebuildAt=timer.curtime()+3
+        if not reported then
+            reported=true
+            pcall(printConsole,"BOLT | Physical chassis unavailable. Using simulated movement. Check custom prop and physics permissions.")
+        end
+    end
+    local function spawnHull()
+        if not prop.canSpawn() or not hasPermission("prop.createCustom") then return false end
+        local points={}
+        for _,z in ipairs({-6,7}) do
+            for _,c in ipairs(corners) do
+                points[#points+1]=V(19*c[1],9*c[2],z)
+                points[#points+1]=V(15*c[1],13*c[2],z)
+            end
+        end
+        hull=prop.createCustom(pos,A(pitch,yaw,roll),{points},false)
+        if not hull or not hull:isValid() then return false end
+        chassis=hull
+        hull:setMass(26)
+        hull:setColor(Color(255,255,255,0))
+        return true
+    end
+    local function moveHull(p,heading)
+        hull:setPos(p)
+        hull:setAngles(A(0,heading,0))
+        hull:getPhysicsObject():setVelocity(zero)
+        hull:setAngleVelocity(zero)
+    end
+    local function floorAt(p,depth)
+        local t=trace.line(p,p-up*depth,ignore,MASK.SOLID)
+        if t.Hit and not t.StartSolid and not t.HitSky and t.HitNormal.z>0.55 then
+            return t.HitPos
+        end
+    end
+    -- Search a local grid only when a chassis sweep blocks the direct route.
+    -- Nodes sit at standing height, even when the suspension is compressed.
+    local search,path,waypoint,checkAt,replanAt,plannedGoal
+    local function clearRoute()
+        approach=false
+        search,path,waypoint,plannedGoal=nil,nil,nil,nil
+        checkAt,replanAt=0,0
+    end
+    clearRoute()
+    -- Only inspect constraints on this chassis. A prop may have a NoCollide
+    -- pair with another object and still block BOLT normally.
+    local pairCheck,pairWarning=0,false
+    local function refreshPairs(now)
+        if not hull or now<pairCheck or not constraint or not constraint.getTable then return end
+        pairCheck=now+0.35
+        local ok,links=pcall(constraint.getTable,hull)
+        if not ok then
+            if not pairWarning then
+                pairWarning=true
+                pcall(printConsole,"BOLT | Unable to read chassis constraints.")
+            end
+            links={}
+        end
+        local current,nearby={},{}
+        local changed=false
+        for _,link in pairs(links) do
+            if link.Type=="NoCollide" or link.nocollide==true or link.nocollide==1 then
+                local other
+                if link.Ent1==hull then other=link.Ent2
+                elseif link.Ent2==hull then other=link.Ent1 end
+                if other and other:isValid() and other:entIndex()>0 then
+                    local index=other:entIndex()
+                    if not current[index] then
+                        current[index]=true
+                        if not excluded[index] then changed=true end
+                        if other:getNearestPoint(pos):getDistanceSqr(pos)<160*160 then
+                            nearby[#nearby+1]=index
+                        end
+                    end
+                end
+            end
+        end
+        for index in pairs(excluded) do
+            if not current[index] then changed=true break end
+        end
+        excluded=current
+        if changed then clearRoute() end
+        -- Clients need only nearby pairs for paw placement. Expire old
+        -- snapshots if the chassis is removed or updates stop arriving.
+        if (#nearby>0 or changed) and net.getBytesLeft()>120+#nearby*2 then
+            net.start("bolt_nocollide")
+            net.writeUInt(#nearby,16)
+            for _,index in ipairs(nearby) do net.writeUInt(index,16) end
+            net.send()
+        end
+    end
+    local function horizontal(v) return V(v.x,v.y,0) end
+    local tightMin,tightMax=V(-13,-13,-6),V(13,13,7)
+    -- Project the two pairs of beveled chassis corners onto the map axes.
+    -- The larger square is only needed when checking room to turn.
+    local function chassisBounds(dir)
+        local x,y=math.abs(dir.x),math.abs(dir.y)
+        local w=math.max(19*x+9*y,15*x+13*y)+0.25
+        local d=math.max(19*y+9*x,15*y+13*x)+0.25
+        return V(-w,-d,-7),V(w,d,8)
+    end
+    local function bodySweep(a,b,dir,filter)
+        local lo,hi=chassisBounds(dir)
+        return trace.hull(a,b,lo,hi,filter or ignore,MASK.SOLID)
+    end
+    local function clearSweep(a,b)
+        local delta=b-a
+        local straightDir=horizontal(delta)
+        local dir=straightDir:getLength()>0.01 and unit(straightDir) or A(0,yaw,0):getForward()
+        local t=bodySweep(a,b,dir)
+        if not t.Hit and not t.StartSolid and not t.AllSolid then return true end
+        if not t.StartSolid then return false end
+        -- A shove can leave the clearance margin inside a wall. Allow an
+        -- exit only if the core is clear and full clearance returns quickly.
+        local exit=a+delta*math.min(1,18/math.max(1,delta:getLength()))
+        local core=trace.hull(a,exit,tightMin,tightMax,ignore,MASK.SOLID)
+        if core.Hit or core.StartSolid then return false end
+        local rest=bodySweep(exit,b,dir)
+        return not rest.Hit and not rest.StartSolid and not rest.AllSolid
+    end
+    -- Chain trips from BOLT's current location, even on maps without a navmesh.
+    -- Keep each search local and give up if a route stops making progress.
+    local bestDistance,progressUntil,shortTrip
+    local function mapwide(now)
+        if roamGoal then
+            local distance=horizontal(roamGoal-pos):getLength()
+            if distance<bestDistance-24 then
+                bestDistance,progressUntil=distance,now+6
+            end
+            if distance>=22 and now<progressUntil and now<roamUntil then return roamGoal end
+            roamGoal=nil
+            roamAt=now+(distance<22 and math.random(10,25)/10 or 0.25)
+            clearRoute()
+        end
+        if now<roamAt then return end
+        roamAt=now+0.45
+        local heading=math.random(0,359)
+        local longest=55
+        for i=0,3 do
+            local dir=A(0,heading+90*i,0):getForward()
+            local distance=shortTrip and math.random(90,420) or math.random(1200,3200)
+            -- Shorten the trip inside buildings. Leave room to turn at the wall.
+            local hit=trace.line(pos,pos+dir*distance,ignore,MASK.SOLID)
+            if hit.Hit then distance=(hit.HitPos-pos):getLength()-40 end
+            if not hit.StartSolid and distance>longest then
+                local point=pos+dir*distance
+                local floor=floorAt(point+up*48,180) or floorAt(point,110)
+                if floor and clearSweep(floor+up*29,floor+up*29) then
+                    roamGoal,longest=floor,distance
+                    if distance>=1200 then break end
+                end
+            end
+        end
+        shortTrip=not roamGoal and not shortTrip
+        if roamGoal then
+            bestDistance,progressUntil=longest,now+6
+            roamUntil=now+10+longest/40
+            clearRoute()
+        end
+        return roamGoal
+    end
+    -- Pick grounded destinations around the owner. Give up on a blocked
+    -- destination after a few seconds, and pause between walks.
+    local function wander(now,anchor)
+        if mode==7 then return mapwide(now) end
+        local extended=mode==6
+        if horizontal(anchor-pos):getLength()>(extended and 1050 or 360) then
+            roamGoal,roamAt=nil,0
+            return anchor
+        end
+        if roamGoal and (now>=roamUntil or horizontal(roamGoal-pos):getLength()<22
+            or horizontal(roamGoal-anchor):getLength()>(extended and 980 or 320)) then
+            roamGoal=nil
+            roamAt=now+math.random(12,32)/10
+            clearRoute()
+        end
+        if not roamGoal and now>=roamAt then
+            roamAt=now+0.5
+            for i=1,4 do
+                local dir=A(0,math.random(0,359),0):getForward()
+                local radius=extended and math.random(330,900) or math.random(105,260)
+                local point=anchor+dir*radius
+                local floor=floorAt(point+up*55,110)
+                if floor and horizontal(floor-pos):getLength()>90 then
+                    local p=floor+up*29
+                    if clearSweep(p,p) then
+                        roamGoal=floor
+                        roamUntil=now+(extended and 7+horizontal(floor-pos):getLength()/52 or 9)
+                        clearRoute()
+                        break
+                    end
+                end
+            end
+        end
+        return roamGoal
+    end
+    -- Check individual risers, not the total climb across a whole grid cell.
+    local STEP_UP,STEP_DOWN=12,14
+    local function tread(p,z)
+        local g=floorAt(V(p.x,p.y,z+STEP_UP+1),STEP_UP+STEP_DOWN+2)
+        if g and g.z-z<=STEP_UP and z-g.z<=STEP_DOWN then return g.z end
+    end
+    local function walkable(a,offset,base)
+        base=base or floorAt(a+up*4,58)
+        if not base then return end
+        local z=base.z
+        local steps=math.ceil(offset:getLength()/8)
+        for i=1,steps do
+            z=tread(a+offset*(i/steps),z)
+            if not z then return end
+        end
+        local b=V(a.x+offset.x,a.y+offset.y,z+29)
+        if clearSweep(a,b) then return b end
+        -- On steep stairs the low corner of the axis-aligned sweep can
+        -- clip a tread. Require headroom for the raised chassis as well.
+        if math.abs(z-base.z)>2 and clearSweep(a+up*6,b+up*6) then return b end
+    end
+    local function straight(a,goal,reachLimit)
+        local delta=horizontal(goal-a)
+        local length=delta:getLength()
+        if length<1 then return true end
+        local reach=math.min(reachLimit or 160,length)
+        local dir=delta/length
+        -- Leave room for the owner to stand next to a wall. Still check
+        -- line of sight so a wall between us cannot masquerade as arrival.
+        if not roamGoal and reach==length and not trace.line(a,a+delta,ignore,MASK.SOLID).Hit then
+            reach=math.max(1,length-48)
+        end
+        local step=dir*reach
+        local near=math.min(40,reach)
+        local landing=walkable(a,dir*near)
+        if not landing then return false end
+        if reach<=near or math.abs(landing.z-a.z)>3 then return true end
+        if clearSweep(a,a+step) and floorAt(a+step+up*5,55) then return true end
+        -- Look beyond a flat approach for the start of a staircase. Only
+        -- inspect the first change in elevation; recheck as we approach it.
+        for dist=near+8,math.min(168,reach+7),8 do
+            local p=a+dir*math.min(dist,reach)
+            local z=tread(p,landing.z-29)
+            if not z then return false end
+            if math.abs(z+29-landing.z)>1 then
+                return clearSweep(a,p+up*(z+29-a.z))
+            end
+        end
+        return false
+    end
+    local directions={{1,0},{0,1},{0,-1},{1,1},{1,-1},{-1,0},{-1,1},{-1,-1}}
+    local function startSearch(goal)
+        local axis=unit(horizontal(goal-pos))
+        local root={p=pos,x=0,y=0,g=0,score=0}
+        search={open={root},best={[0]=0},f=axis*36,r=V(-axis.y,axis.x,0)*36,
+            count=0,origin=pos}
+        plannedGoal=goal
+    end
+    local function nextNode(s,now)
+        if #s.open==0 or s.count>=64 then
+            search=nil
+            replanAt=now+1.2
+            return
+        end
+        local index=1
+        for i=2,#s.open do
+            if s.open[i].score<s.open[index].score then index=i end
+        end
+        local n=s.open[index]
+        s.open[index]=s.open[#s.open]
+        s.open[#s.open]=nil
+        s.count=s.count+1
+        if n.g>s.best[n.x*64+n.y] then return end
+        -- Backing away must not put the same wall just beyond the lookahead.
+        local detour=horizontal(n.p-s.origin):getLength()
+        if n.parent and straight(n.p,plannedGoal,160+detour) then
+            path={}
+            while n.parent do
+                path[#path+1]=n.p
+                n=n.parent
+            end
+            waypoint=#path
+            search=nil
+            checkAt=0
+            return
+        end
+        s.base=floorAt(n.p+up*4,58)
+        if s.base then s.node,s.edge=n,1 end
+    end
+    local function expand(now)
+        local s=search
+        -- Separate the long sightline check from the eight neighbor tests.
+        if not s.node then nextNode(s,now) return end
+        local n=s.node
+        local remainingChecks=busy and 1 or 3
+        while s.edge<=#directions do
+            local dir=directions[s.edge]
+            s.edge=s.edge+1
+            local x,y=n.x+dir[1],n.y+dir[2]
+            local key=x*64+y
+            local cost=n.g+((dir[1]==0 or dir[2]==0) and 36 or 50.912)
+            if math.abs(x)<=10 and math.abs(y)<=10 and (not s.best[key] or cost<s.best[key]) then
+                local p=walkable(n.p,s.f*dir[1]+s.r*dir[2],s.base)
+                if p then
+                    local remaining=horizontal(plannedGoal-p):getLength()
+                    s.best[key]=cost
+                    s.open[#s.open+1]={x=x,y=y,p=p,parent=n,g=cost,score=cost+remaining*1.2}
+                end
+                remainingChecks=remainingChecks-1
+                if remainingChecks==0 and s.edge<=#directions then return end
+            end
+        end
+        s.node=nil
+    end
+    -- Test the tucked chassis along the ballistic arc, including the ceiling.
+    local function arc(j,t)
+        return j.origin+j.velocity*t-up*(0.5*j.gravity*t*t)
+    end
+    local jumpMin,jumpMax=V(-23,-23,-12),V(23,23,11)
+    local function jumpPlan(flat)
+        local distance=flat:getLength()
+        if distance<120 then return end
+        local dir=flat/distance
+        local base=floorAt(pos+up*3,50)
+        if not base or math.abs(pos.z-base.z-29)>6 then return end
+        local start=base+up*(STEP_UP+0.5)
+        local face=trace.line(start,start+dir*math.min(185,distance-60),ignore,MASK.SOLID)
+        if not face.Hit or face.StartSolid or not face.HitNormal or math.abs(face.HitNormal.z)>0.4 then return end
+        local front=horizontal(face.HitPos-start):getLength()
+        if front<34 then return end
+        local before=floorAt(face.HitPos-dir*3+up*4,26)
+        local top=floorAt(face.HitPos+dir*2+up*32,35)
+        if not before or not top or math.abs(before.z-base.z)>3 then return end
+        local rise=top.z-base.z
+        if rise<=STEP_UP or rise>40 then return end
+        local back=trace.line(face.HitPos+dir*50,face.HitPos-dir,ignore,MASK.SOLID)
+        if not back.Hit or back.StartSolid then return end
+        local width=horizontal(back.HitPos-face.HitPos):getLength()
+        if width<0.1 or width>48 then return end
+        local span=front+width+48
+        if distance-span<(roamGoal and 25 or 74) then return end
+        local landing=base+dir*span
+        for i=0,4 do
+            local p=landing
+            if i>0 then p=p+V(corners[i][1]*18,corners[i][2]*15,0) end
+            local ground=floorAt(p+up*12,24)
+            if not ground or math.abs(ground.z-base.z)>5 then return end
+            if i==0 then landing=ground end
+        end
+        if front>56 then return true end
+        local g=physenv.getGravity().z*-1
+        if g<200 or g>1000 then return end
+        local launch=math.sqrt(2*g*(rise+13))
+        local duration=(launch+math.sqrt(launch*launch+2*g*(pos.z-landing.z-29)))/g
+        if span/duration>210 then return end
+        local j={origin=pos,velocity=dir*(span/duration)+up*launch,gravity=g,duration=duration}
+        local previous=pos
+        for i=1,12 do
+            local point=arc(j,duration*i/12)
+            local hit=trace.hull(previous,point,jumpMin,jumpMax,ignore,MASK.SOLID)
+            if hit.Hit or hit.StartSolid then return end
+            if horizontal(point-owner():getPos()):getLength()<46 then return end
+            previous=point
+        end
+        return j
+    end
+    local function launchJump(j,now)
+        if hull then
+            local delta=j.velocity-hull:getPhysicsObject():getVelocity()
+            hull:setAngleVelocity(zero)
+            hull:applyForceCenter(delta*hull:getMass())
+        end
+        j.start=now
+        flight=j
+        jumpAfter=now+j.duration+0.55
+        clearRoute()
+        play("dog_pneumatic1",78,112,0.8)
+    end
+    -- Read-only, incremental A*. Keep our own frontier so other chips and
+    -- NextBots can use the engine's shared navigation lists independently.
+    local function planNav(now,goal)
+        if not navmesh or not navmesh.isLoaded() or navmesh.getNavAreaCount()==0 then
+            nav.status,nav.retry,nav.plan=2,now+5,nil
+            return goal
+        end
+        local p=nav.plan
+        if not p or p.dest:getDistanceSqr(goal)>100^2 or now>p.untilTime then
+            local from=navmesh.getNearestNavArea(pos,120,true,true)
+            local dest=navmesh.getNearestNavArea(goal+up*12,160,true,true)
+            if not from or not dest or not from:isValid() or not dest:isValid() then
+                nav.status,nav.retry,nav.plan=3,now+2,nil
+                return goal
+            end
+            local start={area=from,id=from:getID(),point=pos,cost=0,score=0}
+            p={dest=goal,id=dest:getID(),open={start},best={[start.id]=0},count=0,untilTime=now+8}
+            nav.plan=p
+        end
+        if not p.route then
+            if #p.open==0 or p.count>=160 then
+                nav.status,nav.retry,nav.plan=3,now+3,nil
+                return goal
+            end
+            local k=1
+            for i=2,#p.open do if p.open[i].score<p.open[k].score then k=i end end
+            local node=p.open[k]
+            p.open[k]=p.open[#p.open]
+            p.open[#p.open]=nil
+            p.count=p.count+1
+            if node.id==p.id then
+                p.route={}
+                while node.parent do
+                    p.route[#p.route+1]=node.point
+                    node=node.parent
+                end
+                p.untilTime=now+25
+                clearRoute()
+            elseif node.cost==p.best[node.id] then
+                for _,area in ipairs(node.area:getAdjacentAreas()) do
+                    local id=area:getID()
+                    if (not p.best[id] or p.best[id]>node.cost) and not area:isUnderwater() and not area:isBlocked(-2,false) then
+                        local point=area:getCenter()
+                        local cost=node.cost+(point-node.point):getLength()
+                        if not p.best[id] or cost<p.best[id] then
+                            p.best[id]=cost
+                            p.open[#p.open+1]={area=area,id=id,point=point,parent=node,cost=cost,
+                                score=cost+(goal-point):getLength()}
+                        end
+                    end
+                end
+            end
+        end
+        nav.status=1
+        if p.route then
+            while #p.route>0 do
+                local target=p.route[#p.route]
+                local gap=horizontal(target-pos):getLength()
+                if gap>38 then
+                    if p.waypoint~=target or gap<p.gap-18 then
+                        p.waypoint,p.gap,p.deadline=target,gap,now+4
+                    elseif now>=p.deadline then
+                        -- A prop may block an otherwise valid map connection.
+                        nav.status,nav.retry,nav.plan=3,now+4,nil
+                        clearRoute()
+                        return goal
+                    end
+                    return target
+                end
+                p.route[#p.route]=nil
+            end
+        end
+        return goal
+    end
+    local function destination(now,goal)
+        nav.intermediate=false
+        if not nav.enabled or now<(nav.retry or 0) then return goal end
+        if now>=(nav.next or 0) then
+            nav.next=now+(busy and 0.065 or 0.03)
+            local ok,target=pcall(planNav,now,goal)
+            if not ok then
+                nav.status,nav.retry,nav.plan,nav.target=3,now+3,nil,nil
+            else nav.target=target~=goal and target or nil end
+        end
+        nav.intermediate=nav.target~=nil
+        return nav.target or goal
+    end
+    local function steer(now,goal,flat)
+        if plannedGoal and horizontal(goal-plannedGoal):getLength()>80 then clearRoute() end
+        if search and horizontal(pos-search.origin):getLength()>24 then clearRoute() end
+        if path and horizontal(path[waypoint]-pos):getLength()<9 then
+            waypoint=waypoint-1
+            if waypoint==0 then clearRoute() end
+        end
+        if now>=checkAt then
+            local plan=not path and not search and now>=jumpAfter and jumpPlan(flat)
+            if plan then
+                clearRoute()
+                approach=true
+                if plan~=true then
+                    if math.abs(wrap(flat:getAngle().y-yaw))<15 and math.abs(vz)<45 then
+                        if pcall(launchJump,plan,now) then return flat,0 end
+                        jumpAfter=now+1
+                        approach=false
+                    else return flat,0 end
+                end
+            elseif straight(pos,goal,path and 320 or 160) then
+                clearRoute()
+            elseif path and not clearSweep(pos,path[waypoint]) then
+                clearRoute()
+                startSearch(goal)
+            elseif not path and not search and now>=replanAt then
+                approach=false
+                startSearch(goal)
+            end
+            checkAt=now+(approach and 0.065 or (search and 0.5 or 0.16))
+            if search then return flat,0 end
+        end
+        if approach then return flat,78 end
+        -- Bound trace work per tick, including on a completely sealed route.
+        if search and now>=(search.nextSlice or 0) then
+            search.nextSlice=now+(busy and 0.04 or 0.025)
+            expand(now)
+        end
+        if path then
+            local delta=horizontal(path[waypoint]-pos)
+            return delta,math.min(78,delta:getLength()*4)
+        end
+        if search or plannedGoal then return flat,0 end
+        local stop=(roamGoal or nav.intermediate) and 14 or 67
+        return flat,math.min(roamGoal and 72 or 112,math.max(0,(flat:getLength()-stop)*2.8))
+    end
+    local function place(recall)
+        local anchor=recall and owner():getPos() or chip():getPos()
+        local heading=owner():getEyeAngles().y
+        for i=0,8 do
+            local offset=A(0,heading+i*45,0):getForward()*(i==8 and 0 or (recall and 70 or 34))
+            local start=anchor+up*18
+            local ground=floorAt(start+offset,320)
+            if ground and not trace.line(start,start+offset,ignore,MASK.SOLID).Hit then
+                local p=ground+up*29
+                -- Include the owner in the clearance check for a solid spawn.
+                local test=bodySweep(p,p,A(0,heading,0):getForward(),blocksSpawn)
+                if not test.Hit and not test.StartSolid then
+                    if hull and hull:isValid() then
+                        if hull:isPlayerHolding() or hull:isFrozen() then return false end
+                        if not pcall(moveHull,p,heading+180) then return false end
+                    end
+                    pos,yaw,pitch,roll=p,heading+180,0,0
+                    speed,vz,phase=0,0,0
+                    tripUntil,tripAfter,pendingTrip,canTrip=0,timer.curtime()+0.4,nil,false
+                    sampleVelocity,aloft=nil,false
+                    flight=nil
+                    resetFlip()
+                    clearRoute()
+                    return true
+                end
+            end
+        end
+    end
+    enableHud(owner(),true)
+    local nextOpen=0
+    hook.add("starfallused","bolt_use",function(p,e)
+        if p~=owner() or e~=chip() or timer.curtime()<nextOpen then return end
+        nextOpen=timer.curtime()+0.4
+        enableHud(p,true)
+        net.start("bolt_menu")
+        net.send(p)
+    end)
+    -- A single Wiremod turret fires from the tip of the animated shotgun.
+    local armed,status,shot=false,0,0
+    local gunYaw,gunPitch,victim,nextScan,nextShot,pumpAt=0,0,nil,0,0,nil
+    local weapon=weapons[weaponId]
+    local range,configured=weapon.ranges[rangeId],nil
+    local turret,bracing,settledAt,spawnAfter=nil,false,nil,0
+    local function removeTurret()
+        bracing,settledAt=false,nil
+        if turret and turret:isValid() then turret:remove() end
+        turret=nil
+    end
+    hook.add("removed","bolt_turret",removeTurret)
+    local function mountTurret(now,muzzle,aim)
+        if turret and turret:isValid() then
+            if configured~=weaponId then
+                -- Update the existing Wire entity without leaving extra props behind.
+                wire.triggerInput(turret,"NumBullets",weapon.count)
+                wire.triggerInput(turret,"Spread",weapon.spread)
+                wire.triggerInput(turret,"Damage",weapon.damage)
+                wire.triggerInput(turret,"Delay",weapon.delay-0.05)
+                wire.triggerInput(turret,"Sound",weapon.sound)
+                configured=weaponId
+            end
+            turret:setPos(muzzle)
+            turret:setAngles(aim)
+            return true
+        end
+        if now<spawnAfter or not wire or not wire.triggerInput or not prop.createSent
+            or not prop.canSpawn() then return false end
+        spawnAfter=now+2
+        -- Wire uses attachment 1 as the muzzle when present. This plain
+        -- carrier has no attachments, so its origin is the shot origin.
+        turret=prop.createSent(muzzle,aim,"gmod_wire_turret",true,{
+            Model="models/hunter/blocks/cube025x025x025.mdl",
+            delay=weapon.delay-0.05,damage=weapon.damage,force=1,numbullets=weapon.count,spread=weapon.spread,
+            sound=weapon.sound,tracer="Tracer",tracernum=1
+        })
+        if not turret or not turret:isValid() then return false end
+        if not hasPermission("wire.trigger",turret) then
+            removeTurret()
+            -- Wait for an explicit re-arm instead of spawning denied props repeatedly.
+            spawnAfter=math.huge
+            pcall(printConsole,"BOLT | Wire trigger permission denied. Re-arm after granting access.")
+            return false
+        end
+        turret:setSolid(false)
+        turret:setColor(Color(255,255,255,0))
+        wire.triggerInput(turret,"Fire",0)
+        wire.triggerInput(turret,"Shoot",0)
+        configured=weaponId
+        return true
+    end
+    local function playerInSpread(muzzle,forward)
+        for _,ply in ipairs(find.allPlayers()) do
+            if ply:isValid() and ply:isAlive() then
+                local offset=ply:obbCenterW()-muzzle
+                local along=offset:dot(forward)
+                if along>=-20 and (offset-forward*along):getLength()<42+math.max(0,along)*weapon.spread*1.5 then
+                    return true
+                end
+            end
+        end
+        return false
+    end
+    local function validTarget(e)
+        if not e or not e:isValid() or e:isPlayer() or not e:isNPC() or e:getHealth()<=0 then return false end
+        -- Leave turrets in the shot trace so they still block fire.
+        local class=string.lower(e:getClass())
+        return not string.find(class,"turret",1,true) and not string.find(class,"sentry",1,true)
+    end
+    local function visibleNPC(e,origin,filter)
+        if not validTarget(e) then return end
+        local point=e:obbCenterW()
+        local offset=point-origin
+        local dist=offset:getLength()
+        if dist<weapon.length+1 or dist>range or offset.z< -0.39*dist or offset.z>0.9*dist then return end
+        local hit=trace.line(origin,point,filter,MASK.SHOT)
+        if not hit.StartSolid and not hit.AllSolid and hit.Entity==e then return point end
+    end
+    local function defend(now,dt,paused)
+        bracing=false
+        if pumpAt and now>=pumpAt then
+            pumpAt=nil
+            play("shotgun_cock",74,107,0.62)
+        end
+        local origin=pos+A(pitch,yaw,roll):getUp()*mountHeight
+        if paused or mode==3 then
+            victim,status,gunYaw,gunPitch=nil,5,yaw,0
+            settledAt=nil
+            if turret and turret:isValid() then
+                turret:setPos(origin+A(0,yaw,0):getForward()*weapon.length)
+                turret:setAngles(A(0,yaw,0))
+            end
+            return
+        end
+        if not hasPermission("find") then status=4 return end
+        -- Do not reuse the movement filter: the owner must block fire too.
+        local filter={chip()}
+        if hull then filter[#filter+1]=hull end
+        if turret and turret:isValid() then filter[#filter+1]=turret end
+        if now>=nextScan then
+            nextScan=now+(busy and 0.55 or 0.3)
+            local best=range*range
+            victim=nil
+            for _,e in ipairs(find.inSphere(origin,range)) do
+                if validTarget(e) then
+                    local d=e:obbCenterW():getDistanceSqr(origin)
+                    if d<best and visibleNPC(e,origin,filter) then
+                        best,victim=d,e
+                    end
+                end
+            end
+        end
+        local point=visibleNPC(victim,origin,filter)
+        local desired=point and (point-origin):getAngle() or A(0,yaw,0)
+        gunYaw=wrap(gunYaw+clamp(wrap(desired.y-gunYaw),270*dt))
+        gunPitch=gunPitch+clamp(wrap(desired.p-gunPitch),185*dt)
+        local aim=A(gunPitch,gunYaw,0)
+        local forward=aim:getForward()
+        local muzzle=origin+forward*weapon.length
+        if not mountTurret(now,muzzle,aim) then status,settledAt=3,nil return end
+        if not point then status,settledAt=1,nil return end
+        bracing=true
+        if speed>6 or math.abs(vz)>10 then
+            status,settledAt=7,nil
+            return
+        end
+        settledAt=settledAt or now
+        if now-settledAt<0.12 then status=7 return end
+        status=2
+        if now<nextShot or forward:dot(unit(point-origin))<0.9997 then return end
+        if turret:getPos():getDistanceSqr(muzzle)>1 or turret:getForward():dot(forward)<0.9999 then return end
+        local bore=trace.line(origin,muzzle,filter,MASK.SHOT)
+        if bore.Hit or bore.StartSolid or bore.AllSolid then return end
+        local t=trace.line(muzzle,muzzle+forward*(range-weapon.length),filter,MASK.SHOT)
+        if not t.Hit or t.StartSolid or t.AllSolid or t.Entity~=victim or not validTarget(victim) then return end
+        if playerInSpread(muzzle,forward) then status=5 return end
+        -- Shoot fires once on positive input. Never latch the automatic Fire input.
+        nextShot=now+weapon.delay
+        wire.triggerInput(turret,"Shoot",1)
+        wire.triggerInput(turret,"Shoot",0)
+        shot=(shot+1)%256
+        if weaponId==1 then pumpAt=now+0.28 end
+        if hull then
+            -- Apply the kick above the center of mass so the chassis rocks
+            -- opposite the barrel and settles back on its suspension.
+            hull:applyForceOffset(-forward*(hull:getMass()*weapon.kick),origin)
+        end
+    end
+    local lastAim=0
+    local function updateDefense(now,dt,paused)
+        if not armed or status==6 then return end
+        if not paused and now-lastAim<(busy and 0.045 or 0.025) then return end
+        dt=math.min(0.06,now-lastAim)
+        lastAim=now
+        local ok,err=pcall(defend,now,dt,paused)
+        if not ok then
+            status=6
+            removeTurret()
+            local msg=type(err)=="table" and (err.msg or err.message) or err
+            pcall(printConsole,"BOLT defense | "..string.sub(tostring(msg),1,140))
+        end
+    end
+    net.receive("bolt_paint",function(bits,p)
+        if p~=owner() or bits<4 or timer.curtime()<nextUse then return end
+        local choice=net.readUInt(4)+1
+        if not schemes[choice] then return end
+        schemeId=choice
+        nextUse=timer.curtime()+0.15
+        nextSend=0
+    end)
+    net.receive("bolt_loadout",function(bits,p)
+        if p~=owner() or bits<3 or timer.curtime()<nextUse then return end
+        local choice=net.readUInt(3)
+        if choice<1 or choice>6 then return end
+        nextUse=timer.curtime()+0.15
+        if choice<=3 then
+            weaponId=choice
+            weapon=weapons[weaponId]
+            pumpAt=nil
+            nextShot=math.max(nextShot,timer.curtime()+0.4)
+        else
+            rangeId=choice-3
+        end
+        range=weapon.ranges[rangeId]
+        victim,settledAt,bracing,nextScan,nextSend=nil,nil,false,0,0
+    end)
+    net.receive("bolt_control",function(bits,p)
+        if p~=owner() or bits<4 or timer.curtime()<nextUse then return end
+        local n=net.readUInt(4)
+        if n==10 then
+            nextUse=timer.curtime()+0.2
+            nav={enabled=not nav.enabled,status=nav.enabled and 0 or 1}
+            if nav.enabled and (not navmesh or not navmesh.isLoaded() or navmesh.getNavAreaCount()==0) then
+                nav.status=2
+            end
+            clearRoute()
+            nextSend=0
+            return
+        end
+        if n==0 then
+            nextUse=timer.curtime()+0.2
+            lampMode=(lampMode+1)%3
+            nextSend=0
+            return
+        end
+        if n==6 then
+            nextUse=timer.curtime()+0.3
+            armed=not armed
+            if not armed then removeTurret() end
+            if spawnAfter==math.huge then spawnAfter=0 end
+            status=armed and 1 or 0
+            gunYaw,gunPitch,victim,pumpAt=yaw,0,nil,nil
+            nextScan,nextShot=0,math.max(nextShot,timer.curtime()+0.45)
+            nextSend=0
+            return
+        end
+        if n==7 then
+            if timer.curtime()<nextAudioTest then return end
+            nextAudioTest=timer.curtime()+1.6
+            local status=play("dog_playfull1",82,100,1)
+            net.start("bolt_audio_result")
+            net.writeUInt(status,3)
+            net.send(p)
+            return
+        end
+        if n==8 or n==9 then n=n-2 elseif n<1 or n>5 then return end
+        nextUse=timer.curtime()+0.15
+        local ok=true
+        if n==4 then
+            ok=place(true) or false
+            if ok then mode=1 end
+        else mode=n end
+        if ok then
+            nav.plan,nav.target,nav.next=nil,nil,0
+            pilot.expires=0
+            roamGoal,roamAt=nil,0
+            shortTrip=false
+            clearRoute()
+        end
+        if ok and timer.curtime()>=nextVoice then
+            nextVoice=timer.curtime()+2.5
+            play(({"dog_playfull1","dog_idle2","dog_servo2","dog_playfull3","dog_playfull4"})[math.min(n,5)],78,105,0.78)
+        end
+        net.start("bolt_result")
+        net.writeUInt(ok and mode or 0,3)
+        net.send(p)
+    end)
+
+    -- Let a tipped body settle, then kick off the ground. Delay the roll
+    -- until the shoulders have cleared the floor. No position/angle snaps.
+    local function recover(now)
+        if hull:isFrozen() or held then
+            resetFlip()
+            return true
+        end
+        local a=A(pitch,yaw,roll)
+        local upright=a:getUp().z
+        if kickAt then
+            local elapsed=now-kickAt
+            if elapsed>0.85 or (elapsed>0.12 and upright>0.97) then
+                hull:setAngleVelocity(zero)
+                resetFlip()
+                retryFlip=now+1
+                return false
+            end
+            if elapsed>=0.075 then
+                -- Local rotation axis from body up toward world up. Pick a
+                -- shoulder when exactly inverted, where the axis is ambiguous.
+                local axis=V(a:getRight().z,a:getForward().z,0)
+                if axis:getLength()<0.04 then axis=V(1,0,0) end
+                local degrees=math.deg(math.acos(clamp(upright,1)))
+                local rate=math.min(480,degrees/math.max(0.065,landingAt-now))
+                hull:setAngleVelocity(unit(axis)*rate)
+            end
+            return true
+        end
+        if upright>0.17 then resetFlip() return false end
+        if now<retryFlip then return true end
+        local floor=floorAt(pos,24)
+        if not floor or math.abs(vz)>45 then resetFlip() return true end
+        tuckAt=tuckAt or now
+        if now-tuckAt<0.18 then return true end
+        local g=math.max(1,-physenv.getGravity().z)
+        local launch=math.min(210,math.sqrt(2*g*32))
+        local room=trace.hull(pos+up*10,pos+up*(launch*launch/(2*g)+3),
+            V(-20,-16,-5),V(20,16,17),ignore,MASK.SOLID)
+        if room.Hit or room.StartSolid or g<100 then
+            resetFlip()
+            retryFlip=now+0.6
+            return true
+        end
+        hull:applyForceCenter(up*((launch-vz)*hull:getMass()))
+        hull:setAngleVelocity(zero)
+        kickAt=now
+        play("dog_rollover_servos1",78,105,0.75)
+        landingAt=now+math.min(0.58,launch*1.55/g)
+        return true
+    end
+    -- Only recall teleports the prop. Walking applies impulses to its current
+    -- velocity so player pushes, impacts and gravity remain in the simulation.
+    local function drive(dt,f,target,turn,count,force,tilt,bank)
+        if hull:isFrozen() or held then return end
+        local impulse=zero
+        if count>0 then
+            local driveForce=(f*target-planarVelocity)*(bracing and 12 or (target>0 and 9 or 3.8))
+            local strength=math.min(1,330/math.max(1,driveForce:getLength()))
+            local lift=math.max(0,math.min(2400,force-physenv.getGravity().z))
+            impulse=driveForce*strength+up*lift
+        end
+        hull:applyForceCenter(impulse*(dt*hull:getMass()))
+        local spin=hull:getAngleVelocity()
+        local function stabilize(err,rate)
+            return rate+clamp(wrap(err)*88-rate*14,1800)*dt
+        end
+        hull:setAngleVelocity(V(stabilize(bank-roll,spin.x),stabilize(tilt-pitch,spin.y),
+            spin.z+clamp((turn/dt-spin.z)*9,900)*dt))
+    end
+    -- Only the owner's leg solver reports contacts. Physics and recovery
+    -- stay on the server, including the direction and size of the stumble.
+    net.receive("bolt_trip",function(bits,p)
+        if p~=owner() or bits<4 or not canTrip or pendingTrip then return end
+        pendingTrip=net.readUInt(4)
+    end)
+    local function stumble(front,side,now)
+        if front==0 and side==0 then front=1 end
+        tripPitch,tripRoll=clamp(front,1)*30,clamp(side,1)*38
+        if hull then
+            hull:setAngleVelocity(V(tripRoll*4,tripPitch*4,0))
+        end
+        tripUntil,tripAfter=now+0.36,now+1.6
+        nextSend=0
+        clearRoute()
+        play("dog_pneumatic1",76,90,0.65)
+    end
+    local function startTrip(mask,now)
+        local missing,front,side=0,0,0
+        for _,c in ipairs(corners) do
+            if mask%2==1 then
+                missing,front,side=missing+1,front+c[1],side+c[2]
+            end
+            mask=math.floor(mask/2)
+        end
+        if missing>=2 then stumble(front,side,now) end
+    end
+    local scanAt,roughUntil,climb,blocked=0,0,0,false
+    local function scanSteps(now,travel)
+        scanAt=now+0.07
+        blocked,climb=false,0
+        local ground=floorAt(pos+up*4,60)
+        if not ground then blocked=true return end
+        local z=ground.z
+        for i=1,6 do
+            local nextZ=tread(pos+travel*(i*8),z)
+            if not nextZ then
+                if i<=3 then blocked=true end
+                break
+            end
+            if math.abs(nextZ-z)>0.6 then roughUntil=now+0.55 end
+            z=nextZ
+            if i==3 then climb=clamp(z-ground.z,18) end
+        end
+    end
+    -- Share one gaze direction across viewers. Never steer the chassis or
+    -- the defense turret toward a player just because the head noticed them.
+    local gazeAt,gazePoint,watching=0,nil,nil
+    local function gaze(now)
+        if now<pilot.expires then return 52,34 end
+        local frame=A(pitch,yaw,roll)
+        local pivot=pos+frame:getForward()*21+frame:getUp()
+        if now>=gazeAt then
+            gazeAt=now+(busy and 0.55 or 0.25)
+            local best,chosen=420*420,nil
+            gazePoint=nil
+            local players=hasPermission("find") and find.allPlayers() or {owner()}
+            for _,ply in ipairs(players) do
+                if ply:isValid() and ply:isAlive() then
+                    local eye=ply:getEyePos()
+                    local delta=eye-pivot
+                    local d=delta:getLengthSqr()
+                    local score=ply==watching and d*0.75 or d
+                    if d>1 and d<=420*420 and score<best and delta:dot(frame:getForward())>=-0.25*math.sqrt(d) then
+                        local hit=trace.line(pivot,eye,blocksSpawn,MASK.SOLID)
+                        if not hit.StartSolid and (not hit.Hit or hit.Entity==ply) then
+                            best,chosen,gazePoint=score,ply,eye
+                        end
+                    end
+                end
+            end
+            watching=chosen
+        end
+        if not gazePoint then return 52,34 end
+        local delta=gazePoint-pivot
+        local forward=math.max(0.01,delta:dot(frame:getForward()))
+        local side=delta:dot(frame:getRight())
+        local pan=-math.deg(math.atan2(side,forward))
+        local tilt=-math.deg(math.atan2(delta:dot(frame:getUp()),math.sqrt(forward*forward+side*side)))
+        return math.floor(clamp(pan,52)+52.5),math.floor(clamp(tilt,34)+34.5)
+    end
+    -- Stream entities near BOLT only while the owner is watching. Expire
+    -- the request even if the client disconnects without sending a stop.
+    local viewUntil,pvsAt,pvsActive,pvsWarned=0,0,false,false
+    net.receive("bolt_camera",function(bits,p)
+        if p~=owner() or bits<1 then return end
+        viewUntil=mode==7 and net.readUInt(1)==1 and timer.curtime()+3 or 0
+        if viewUntil==0 then pilot.expires=0 end
+    end)
+    net.receive("bolt_drive",function(bits,p)
+        local now=timer.curtime()
+        if p~=owner() or bits<4 or mode~=7 or now>=viewUntil or not p:isAlive() then return end
+        local gas,turn=net.readUInt(2),net.readUInt(2)
+        if gas>2 or turn>2 then pilot.expires=0 return end
+        if pilot.expires<=now then
+            roamGoal,roamAt=nil,0
+            nav.plan,nav.target=nil,nil
+            clearRoute()
+        end
+        if pilot.gas~=gas-1 then scanAt=0 end
+        pilot.gas,pilot.turn,pilot.expires=gas-1,turn-1,now+0.4
+    end)
+    local function updateVisibility(now)
+        if mode~=7 then viewUntil=0 end
+        if now>=viewUntil then
+            if pvsActive then
+                pcall(function() owner():setPVSPoint(1,nil) end)
+                pvsActive=false
+            end
+            return
+        end
+        if now<pvsAt then return end
+        local ok=pcall(function()
+            owner():setPVSPoint(1,pos+A(pitch,yaw,roll):getForward()*21+up)
+        end)
+        pvsAt=now+(ok and 0.15 or 2)
+        if ok then pvsActive=true
+        elseif not pvsWarned then
+            pvsWarned=true
+            pcall(printConsole,"BOLT | Remote visibility unavailable. Distant entities may be missing.")
+        end
+    end
+    -- Only the waiting state travels with the pose, never the AI prompt.
+    -- Expire it if the owner's client disappears mid-request.
+    local thinkingUntil=0
+    net.receive("bolt_thinking",function(bits,p)
+        if p~=owner() or bits<1 then return end
+        thinkingUntil=net.readUInt(1)==1 and timer.curtime()+5 or 0
+    end)
+    local function sendPose(now)
+        updateVisibility(now)
+        if now<nextSend or net.getBytesLeft()<=80 then return end
+        nextSend=now+(busy and 0.085 or 0.05)
+        local pan,tilt=gaze(now)
+        net.start(channel)
+        net.writeVector(pos)
+        net.writeAngle(A(pitch,yaw,roll))
+        net.writeUInt(math.min(127,math.floor(speed+0.5)),7)
+        net.writeUInt(mode,3)
+        net.writeUInt(hull and hull:entIndex() or 0,16)
+        net.writeUInt((held or aloft or tuckAt or flight or now<tripUntil) and 1 or 0,1)
+        net.writeUInt(status,3)
+        if armed then
+            net.writeAngle(A(gunPitch,gunYaw,0))
+            net.writeUInt(shot,8)
+        end
+        net.writeUInt(lampMode,2)
+        net.writeUInt(weaponId,2)
+        net.writeUInt(rangeId,2)
+        net.writeUInt(schemeId-1,4)
+        net.writeUInt(canTrip and not flight and not aloft and 1 or 0,1)
+        net.writeUInt(pan,7)
+        net.writeUInt(tilt,7)
+        net.writeUInt(nav.status,2)
+        net.writeUInt(listenMode,2)
+        net.writeUInt(now<thinkingUntil and 1 or 0,1)
+        net.send()
+    end
+    local function airborne(now)
+        local t=now-flight.start
+        if not hull then
+            local dest=arc(flight,math.min(t,flight.duration))
+            if not clearSweep(pos,dest) then
+                flight=nil
+                speed,vz=0,0
+                return false
+            end
+            pos=dest
+            speed=horizontal(flight.velocity):getLength()
+            vz=flight.velocity.z-flight.gravity*t
+        end
+        if t<flight.duration-(hull and 0.055 or 0) then return true end
+        local ground=floorAt(pos,48)
+        if hull and not ground and t<flight.duration+0.2 then return true end
+        flight=nil
+        if not hull then speed,vz=0,0 end
+        if ground then footfall(true,true) end
+        scanAt=0
+        return false
+    end
+    local tight,spaceAt,lane,laneClear=false,0,nil,false
+    local function corridorAxis()
+        local frame=A(0,yaw,0)
+        local side=frame:getRight()
+        local f=frame:getForward()
+        -- Follow the wall tangent when the owner stands off the centerline.
+        -- A point near a wall may be reachable by a player but not the robot.
+        for sign=-1,1,2 do
+            local edge=trace.line(pos,pos+side*(25*sign),ignore,MASK.SOLID)
+            if edge.Hit and not edge.StartSolid and math.abs(edge.HitNormal.z)<0.25 then
+                local tangent=unit(up:cross(edge.HitNormal))
+                if math.abs(tangent:dot(f))>0.8 then return tangent end
+            end
+        end
+        return f
+    end
+    -- Only send the kind of contact, never player names or arbitrary text.
+    local reactionAt={0,0,0}
+    local function react(kind,now)
+        if now<reactionAt[kind] or net.getBytesLeft()<64 then return end
+        reactionAt[kind]=now+8
+        net.start("bolt_reaction")
+        net.writeUInt(kind,2)
+        net.send(owner())
+    end
+    local function syncChassis(now)
+        if not pos then
+            if now<retry then return end
+            retry=now+1
+            if not place(false) and not place(true) then return end
+        end
+        if hull and not hull:isValid() then
+            release()
+            pairCheck,nextSend=0,0
+            rebuildAt=now+0.25
+        end
+        if not hull and not flight and now>=rebuildAt then
+            if not attempted then attempted=true bootAt=now+0.75 end
+            rebuildAt=now+1
+            local test=bodySweep(pos,pos,A(0,yaw,0):getForward(),blocksSpawn)
+            if not test.Hit and not test.StartSolid and not test.AllSolid then
+                local ok,created=pcall(spawnHull)
+                if not ok or not created then fallback()
+                else pairCheck,nextSend=0,0 end
+            end
+        end
+        if bootAt and now>=bootAt then
+            bootAt=nil
+            play("dog_servo2",76,105,0.7)
+        end
+        if hull then
+            pos=hull:getPos()
+            -- Starfall reports both gun types and use-key grabs here.
+            local grabbed=hull:isPlayerHolding()
+            if grabbed and not held then react(1,now) end
+            held=grabbed
+            local a=hull:getAngles()
+            pitch,yaw,roll=a.p,a.y,a.r
+            local v=hull:getPhysicsObject():getVelocity()
+            planarVelocity=horizontal(v)
+            speed=math.min(127,planarVelocity:getLength())
+            vz=v.z
+            refreshPairs(now)
+        end
+        return true
+    end
+    local function checkPush(now)
+        -- Walking adds at most 33 units/s in 0.1 s and recoil adds up to 22.
+        -- Ignore sudden stops against walls and use uncapped physics velocity.
+        if sampleVelocity and now-sampleTime<=0.15 and speed>=40 then
+            local push=planarVelocity-sampleVelocity
+            local strength=push:getLength()
+            if canTrip and speed>=75 and strength>=90 then
+                local frame=A(0,yaw,0)
+                local dir=unit(push)
+                stumble(dir:dot(frame:getForward()),dir:dot(frame:getRight()),now)
+                react(3,now)
+                return
+            elseif strength>=35+330*(now-sampleTime) and push:dot(planarVelocity)>0 then
+                -- Ignore ordinary acceleration, gun kick and braking.
+                react(2,now)
+            end
+        end
+        if not sampleVelocity or now-sampleTime>=0.1 then
+            sampleVelocity,sampleTime=planarVelocity,now
+        end
+    end
+    local function balance(now,recovering)
+        local stable=not recovering and not aloft and now>=tripAfter and now>=jumpAfter
+        canTrip=stable and mode~=3
+        if stable and hull then
+            if not pcall(checkPush,now) then fallback() end
+        else
+            sampleVelocity=nil
+        end
+        if pendingTrip and canTrip and now>=tripAfter and not pcall(startTrip,pendingTrip,now) then fallback() end
+        pendingTrip=nil
+        if now<tripUntil then
+            canTrip=false
+            return true,tripPitch,tripRoll
+        end
+        return false
+    end
+    local probes={at=0}
+    local function suspension(f,r,now)
+        -- Reuse floor heights between scans, but recompute spring compression
+        -- from the live chassis height on every physics tick.
+        if now<probes.at and pos:getDistanceSqr(probes.pos)<9 and math.abs(wrap(yaw-probes.yaw))<4 then
+            local dz=probes.pos.z-pos.z
+            return probes.sum+probes.count*dz,probes.front,probes.side,probes.count
+        end
+        local sum,front,side,count=0,0,0,0
+        local reachable=false
+        for _,c in ipairs(corners) do
+            local foot=floorAt(pos+f*(14*c[1])+r*(10*c[2])+up*4,58)
+            if foot then
+                local h=foot.z-pos.z
+                if h>=-35 then reachable=true end
+                sum,front,side,count=sum+h,front+h*c[1],side+h*c[2],count+1
+            end
+        end
+        aloft=not reachable
+        probes.at=0
+        -- Deep traces can see the landing before the paws can push off it.
+        if aloft then return 0,0,0,0 end
+        if count==4 and math.abs(vz)<30 then
+            probes.pos,probes.yaw=pos,yaw
+            probes.sum,probes.front,probes.side,probes.count=sum,front,side,count
+            probes.at=now+(speed<2 and 0.1 or 0.04)
+        end
+        return sum,front,side,count
+    end
+    local function movementGoal(now,recovering)
+        local free=not recovering and not aloft
+        if mode==7 and now<pilot.expires and owner():isAlive() then
+            return pos,false,free and pilot or nil
+        end
+        local follow=(mode==7 or ((mode==1 or mode==5 or mode==6) and owner():isAlive()))
+            and free and not bracing
+        if not follow then return pos,false end
+        local goal=owner():getPos()
+        if mode>=5 then goal=wander(now,goal) end
+        if not goal then return pos,false end
+        return destination(now,goal),true
+    end
+    hook.add("think","bolt_motion",function()
+        local now=timer.curtime()
+        local dt=math.min(now-last,0.045)
+        if dt<0.014 or not owner():isValid() then return end
+        checkBudget(now)
+        last=now
+        if not syncChassis(now) then return end
+        local recovering=false
+        if hull then
+            local ok,active=pcall(recover,now)
+            if ok then recovering=active else fallback() end
+        end
+        if recovering then flight=nil end
+        if flight and airborne(now) then
+            canTrip,pendingTrip=false,nil
+            updateDefense(now,dt,true) sendPose(now) return
+        end
+        local tripping,fallPitch,fallRoll=balance(now,recovering)
+        if tripping then
+            recovering=true
+            -- Let gravity and collisions take over until the legs extend.
+            if hull then updateDefense(now,dt,true) sendPose(now) return end
+        end
+        local goal,follow,manual=movementGoal(now,recovering)
+        local flat=horizontal(goal-pos)
+        local distance=flat:getLength()
+        local refreshSpace=follow and now>=spaceAt
+        if refreshSpace then
+            local room=trace.hull(pos,pos,mins,maxs,ignore,MASK.SOLID)
+            tight=room.Hit or room.StartSolid
+            lane=tight and corridorAxis() or nil
+            if lane and flat:dot(lane)<0 then lane=-lane end
+            laneClear=false
+            spaceAt=now+0.08
+        end
+        local aim,pace=flat,0
+        if follow and distance>12 then
+            aim,pace=steer(now,goal,flat)
+        else
+            clearRoute()
+        end
+        if flight then updateDefense(now,dt,true) sendPose(now) return end
+        if follow and lane and not path and not approach and distance>0 then
+            local along=flat:dot(lane)
+            local stop=roamGoal and 14 or 67
+            if along>stop and along>distance*0.8 then
+                if refreshSpace then laneClear=walkable(pos,lane*32)~=nil end
+                if laneClear then
+                    aim,pace=lane,math.min(48,(along-stop)*2.8)
+                end
+            end
+        end
+        local errorYaw=follow and distance>12 and wrap(aim:getAngle().y-yaw) or 0
+        if tight and follow then
+            -- Strafe or reverse out of a corridor without swinging the nose
+            -- through the wall. Resume normal turning once the body clears.
+            pace=math.min(48,pace)
+            if math.abs(errorYaw)>90 then errorYaw=wrap(errorYaw+180) end
+            local facing=A(0,yaw+errorYaw,0):getForward()
+            local room=bodySweep(pos,pos,facing)
+            if room.StartSolid or room.Hit or math.abs(errorYaw)>45 then errorYaw=0 end
+        end
+        local turn=clamp(errorYaw,165*dt)
+        if manual then turn=manual.turn*115*dt end
+        if not hull then yaw=wrap(yaw+turn) end
+        local frame=A(0,yaw,0)
+        local f,r=frame:getForward(),frame:getRight()
+        local target=pace*math.max(0,math.cos(math.rad(errorYaw)))
+        local travel=unit(aim)
+        if manual then
+            travel=f*manual.gas
+            target=manual.gas==1 and 100 or (manual.gas==-1 and 65 or 0)
+        end
+        if target>0 then
+            if now>=scanAt then scanSteps(now,travel) end
+            if now<roughUntil then target=math.min(target,48) end
+            if blocked then target=0 end
+        else
+            scanAt,climb=0,0
+        end
+        local accel=clamp((target-speed)/dt,330)
+        if not hull then
+            speed=speed+accel*dt
+        end
+        if not hull and speed>0 then
+            local dest=pos+travel*(speed*dt)
+            local wall=bodySweep(pos,dest,f)
+            if wall.StartSolid and path and clearSweep(pos,path[waypoint]) then
+                wall=trace.hull(pos,dest,tightMin,tightMax,ignore,MASK.SOLID)
+            end
+            local ledge=floorAt(dest+travel*17+up*3,56)
+            if wall.Hit or wall.StartSolid or not ledge then speed=0 else pos=dest end
+        end
+
+        -- Four suspension probes. Average height drives a damped spring,
+        -- differential height banks the deck across ramps and stairs.
+        local sum,front,side,count=suspension(f,r,now)
+        phase=(phase+dt*math.min(3.6,speed/26))%1
+        local height=mode==3 and 9 or 29+math.sin(phase*math.pi*4)*math.min(0.85,speed/80)
+        if target>0 and now<roughUntil then
+            -- Lead the spring on ascent and let the rear feet support a descent.
+            height=height+math.max(0,climb)*0.32
+        end
+        local force=-600
+        if count>0 then
+            force=math.max(-600,(sum/count+height)*175-vz*21)
+        end
+        local tilt=count==4 and clamp(-front*1.02,32) or 0
+        local bank=count==4 and clamp(-side*1.43,22) or 0
+        if tripping then
+            -- No physics prop: collapse the suspension using the same sweep.
+            tilt,bank=fallPitch,fallRoll
+            if count>0 then force=math.max(-600,(sum/count+10)*175-vz*21) end
+        end
+        if hull and not recovering then
+            if not pcall(drive,dt,travel,target,turn,count,force,tilt-accel*0.009,bank+turn/dt*speed*0.00035) then fallback() end
+        elseif not hull then
+            vz=clamp(vz+force*dt,360)
+            local move=bodySweep(pos,pos+up*(vz*dt),f)
+            if move.StartSolid then
+                move=trace.hull(pos,pos+up*(vz*dt),tightMin,tightMax,ignore,MASK.SOLID)
+                if move.StartSolid then pos=nil return end
+            end
+            if move.Hit then vz=0 end
+            pos=move.HitPos
+            if pos.z< -16000 then pos=nil return end
+            pitch=pitch+(tilt-accel*0.009-pitch)*dt*8
+            roll=roll+(bank+turn/dt*speed*0.00035-roll)*dt*8
+        end
+        if not recovering and not aloft and count>=2 and speed>12 and now>=nextFoot and math.abs(vz)<80 then
+            footfall(speed>68,false)
+        end
+        updateDefense(now,dt,manual~=nil or recovering or aloft or count<2 or math.abs(pitch)>38 or math.abs(roll)>38)
+        sendPose(now)
+    end)
+    -- Google and SAM use nearby listeners' BASS permissions. DECtalk gets
+    -- one server download per line, then a single WAV stream to the group.
+    local sequence,nextSpeech,nextDec,decBusy=0,0,0,false
+    net.receive("bolt_listen",function(bits,p)
+        if p~=owner() or bits<2 then return end
+        local setting=net.readUInt(2)
+        if setting<=2 then listenMode,nextSend=setting,0 end
+    end)
+    -- player_say is Starfall's server-side PlayerChat hook. Use one source
+    -- of submitted chat for all players, even outside the owner's PVS.
+    local nextHear,heardAt=0,{}
+    hook.add("PlayerChat","bolt_hear",function(p,raw,teamOnly,dead)
+        if listenMode==0 or not pos or teamOnly==true or teamOnly==1 or dead then return end
+        if not p or not p:isValid() or not p:isPlayer() or not p:isAlive() then return end
+        local now=timer.curtime()
+        local index=p:entIndex()
+        if now<nextHear or now<(heardAt[index] or 0) or net.getBytesLeft()<300 then return end
+        local line,radius=nearbyLine(raw,listenMode)
+        if not line or p:getPos():getDistanceSqr(pos)>radius*radius then return end
+        nextHear,heardAt[index]=now+0.75,now+4
+        net.start("bolt_heard")
+        net.writeUInt(p:getCreationID(),32)
+        net.writeString(line)
+        net.send(owner())
+    end)
+    local function voiceError(message)
+        if not owner():isValid() or net.getBytesLeft()<100 then return end
+        net.start("bolt_voice_error")
+        net.writeString(message)
+        net.send(owner())
+    end
+    local function listeners()
+        local group={owner()}
+        if pos and hasPermission("find") then
+            for _,p in ipairs(find.allPlayers()) do
+                if p~=owner() and p:isValid() and p:getPos():getDistanceSqr(pos)<=1000*1000 then
+                    group[#group+1]=p
+                end
+            end
+        end
+        return group
+    end
+    local function decSpeech(message,id,now)
+        if decBusy or now<nextDec then voiceError("DECtalk needs 8 seconds between lines.") return end
+        local chars={}
+        for i=1,#message do
+            local b=message:byte(i)
+            chars[i]=b>=32 and b<=126 and string.char(b) or " "
+        end
+        local url="https://tts.cyzon.us/tts?text="..http.urlEncode(table.concat(chars))
+        if not hasPermission("http.get",url) then voiceError("Server must allow DECtalk HTTP.") return end
+        if not http.canRequest() or not net.canWriteStream() then voiceError("Server busy. Try again later.") return end
+        decBusy,nextDec=id,now+8
+        local function finish(data,_,headers,code)
+            if decBusy~=id then return end
+            decBusy=false
+            if sequence~=id then return end
+            if code~=200 or not validWav(data) then voiceError("DECtalk failed or timed out.") return end
+            local ok=pcall(function()
+                if not net.canWriteStream() or net.getBytesLeft()<64 then error("Stream busy") end
+                local group=listeners()
+                net.start("bolt_voice_wav")
+                net.writeUInt(id,16)
+                net.writeStream(data,false)
+                net.send(group)
+            end)
+            if not ok then voiceError("DECtalk transfer failed.") end
+        end
+        timer.simple(20,function() finish() end)
+        if not pcall(http.get,url,finish,function() finish() end) then finish() end
+    end
+    net.receive("bolt_say",function(bits,p)
+        if p~=owner() or bits<2 or bits>2048 then return end
+        thinkingUntil=0
+        local provider=net.readUInt(2)
+        local now=timer.curtime()
+        if provider~=0 and now<nextSpeech then voiceError("Please wait between lines.") return end
+        local message=provider~=0 and speechText(net.readString()) or ""
+        if provider~=0 and #message==0 then return end
+        if net.getBytesLeft()<300 then voiceError("Network busy. Try again.") return end
+        sequence=(sequence+1)%65536
+        if provider~=0 then nextSpeech=now+1.5 end
+        local group=provider~=0 and listeners() or nil
+        net.start("bolt_spoken")
+        net.writeUInt(sequence,16)
+        net.writeUInt(provider,2)
+        if provider~=0 then net.writeString(message) end
+        net.send(group)
+        if provider==3 then decSpeech(message,sequence,now) end
+    end)
+    return
+end
+
+local permissions={"hologram.create","mesh","material.create","render.offscreen","bass.loadURL","bass.loadFile","file.write"}
+if player()==owner() then
+    permissions[8],permissions[9],permissions[10]="render.hud","input","input.enablecursor"
+    permissions[11],permissions[12],permissions[13]="render.calcview","input.lockcontrols","file.read"
+    permissions[14]="bass.play2D"
+    permissions[15]="input.chat"
+end
+setupPermissionRequest(permissions,"Draw BOLT, play speech and enable owner controls, camera, chat indicator and local AI.",true)
+local goal,orientation,velocity,state,hullIndex,tucking
+local camera={active=false,received=-10,renew=0}
+local navStatus=0
+local pan,tilt,headPan,headTilt=0,0,0,0
+local lampOn,beam,beamRetry=false,nil,0
+local function removeBeam()
+    local old=beam
+    beam=nil
+    if old then
+        pcall(function() if old:isValid() then old:remove() end end)
+    end
+end
+hook.add("removed","bolt_flashlight",removeBeam)
+local sampleAt,lightVotes=0,0
+local function updateLamp(now,origin)
+    if lampMode==0 and now>=sampleAt then
+        sampleAt=now+0.35
+        -- Sample above the deck, behind the lens. Require two consecutive
+        -- readings outside the dead band so shadows don't chatter the lamp.
+        local ok,c=pcall(render.getLightColor,origin+up*9)
+        if ok and c and validPoint(c) then
+            local brightness=c.x*0.2126+c.y*0.7152+c.z*0.0722
+            local switch=(lampOn and brightness>0.16) or (not lampOn and brightness<0.08)
+            lightVotes=switch and lightVotes+1 or 0
+            if lightVotes>=2 then
+                lampOn=not lampOn
+                lightVotes=0
+            end
+        else
+            lightVotes=0
+        end
+    end
+    if not lampOn and beam then removeBeam() end
+end
+local function aimBeam(origin,a)
+    if not beam or not beam:isValid() then
+        beam=light.createProjected()
+        beam:setTexture("effects/flashlight001")
+        beam:setColor(Color(255,249,234))
+        beam:setBrightness(2.5)
+        beam:setFOV(58)
+        beam:setNearZ(2)
+        beam:setFarZ(850)
+        beam:setLightWorld(true)
+        beam:setEnableShadows(true)
+    end
+    beam:setPos(origin+a:getForward()*4.5)
+    beam:setAngles(A(a.p+7,a.y,a.r))
+    beam:update()
+end
+local pairExpiry=0
+net.receive("bolt_nocollide",function()
+    local snapshot={}
+    local count=net.readUInt(16)
+    for i=1,count do snapshot[net.readUInt(16)]=true end
+    excluded=snapshot
+    pairExpiry=timer.curtime()+1
+end)
+local defense,weaponAngle,lastShot,firedAt=0,nil,nil,-10
+local checkFeet=false
+local bubble={untilTime=0}
+local function setThinking(active)
+    if active then
+        if not bubble.started then
+            bubble.started=timer.curtime()
+            bubble.frame=0
+        end
+        bubble.untilTime=timer.curtime()+5
+    elseif bubble.started then
+        bubble.started,bubble.untilTime,bubble.dirty=nil,0,false
+    end
+end
+net.receive(channel,function()
+    local p,a=net.readVector(),net.readAngle()
+    if not validPoint(p) or not finite(a.p) or not finite(a.y) or not finite(a.r) then return end
+    goal,orientation=p,a
+    camera.received=timer.curtime()
+    velocity,state=net.readUInt(7),net.readUInt(3)
+    hullIndex=net.readUInt(16)
+    tucking=net.readUInt(1)==1
+    defense=net.readUInt(3)
+    if defense>0 then
+        local aim,serial=net.readAngle(),net.readUInt(8)
+        if finite(aim.p) and finite(aim.y) then weaponAngle=aim end
+        if lastShot and lastShot~=serial then firedAt=timer.curtime() end
+        lastShot=serial
+    else
+        weaponAngle,lastShot,firedAt=nil,nil,-10
+    end
+    local nextMode,nextWeapon,nextRange=net.readUInt(2),net.readUInt(2),net.readUInt(2)
+    schemeId=net.readUInt(4)+1
+    checkFeet=net.readUInt(1)==1 and player()==owner()
+    pan,tilt=net.readUInt(7)-52,net.readUInt(7)-34
+    navStatus=net.readUInt(2)
+    listenMode=net.readUInt(2)
+    local waiting=net.readUInt(1)==1
+    if player()~=owner() then setThinking(waiting) end
+    if nextMode~=lampMode then
+        lampMode=nextMode
+        lightVotes,sampleAt,beamRetry=0,0,0
+        if lampMode~=0 then lampOn=lampMode==1 end
+        if not lampOn and beam then removeBeam() end
+    end
+    if weapons[nextWeapon] and weapons[nextWeapon].ranges[nextRange] then
+        if weaponId~=nextWeapon then firedAt=-10 end
+        weaponId,rangeId=nextWeapon,nextRange
+    end
+end)
+
+-- All listeners play the selected voice. Only the owner opens the AI mailbox.
+local voice={draft="",reply="",status="Ready",serial=0,poll=0,provider=1,reactions=1}
+local function showBubble(line)
+    setThinking(false)
+    bubble.line=line
+    bubble.untilTime=timer.curtime()+8
+    bubble.dirty=true
+end
+local function signalThinking(active)
+    setThinking(active)
+    if voice.requestProvider==4 or net.getBytesLeft()<40 then return end
+    net.start("bolt_thinking")
+    net.writeUInt(active and 1 or 0,1)
+    net.send()
+end
+local function finishQuestion()
+    voice.token=nil
+    voice.reacting=nil
+    if voice.heartbeat then
+        voice.heartbeat=nil
+        signalThinking(false)
+    end
+end
+local requestPath,replyPath="bolt_request.txt","bolt_reply.txt"
+local function stopChannel(ch)
+    if ch and ch:isValid() then ch:stop() end
+end
+local function quiet(ended)
+    if not ended then bubble.untilTime=0 end
+    voice.serial=voice.serial+1
+    voice.loading=nil
+    pcall(stopChannel,voice.channel)
+    voice.channel=nil
+    voice.stream=nil
+end
+hook.add("removed","bolt_silence",quiet)
+local function speechError(message)
+    voice.status=message
+    if player()~=owner() and not voice.warned then
+        voice.warned=true
+        pcall(printConsole,"BOLT | "..message:sub(1,96))
+    end
+end
+local function share(provider,message)
+    if net.getBytesLeft()<300 then voice.status="Network busy. Try again." return end
+    voice.status=provider==0 and "Stopped" or "Sending to nearby players..."
+    if provider~=0 then voice.nextAuto=timer.curtime()+(provider==3 and 8.25 or 4) end
+    net.start("bolt_say")
+    net.writeUInt(provider,2)
+    if provider~=0 then net.writeString(speechText(message)) end
+    net.send()
+end
+local function loadSpeech(path,online)
+    local privilege=online and "bass.loadURL" or "bass.loadFile"
+    if not hasPermission(privilege,online and path or nil) then
+        speechError(online and "Allow BASS URL for this voice." or "Allow local BASS audio.")
+        return
+    end
+    local spatial=player()~=owner() or (goal and goal:getDistanceSqr(owner():getPos())<1000*1000)
+    if not spatial and not hasPermission("bass.play2D") then
+        speechError("Allow BASS 2D for distant speech.")
+        return
+    end
+    local serial=voice.serial
+    voice.loading=timer.curtime()+15
+    voice.status="Loading speech..."
+    local flags=(spatial and "3d mono " or "")..(online and "noblock noplay" or "noplay")
+    local ok=pcall(online and bass.loadURL or bass.loadFile,path,flags,function(ch)
+        if serial~=voice.serial or not voice.loading then pcall(stopChannel,ch) return end
+        voice.loading=nil
+        local success=pcall(function()
+            if not ch or not ch:isValid() then error("Missing audio") end
+            if spatial then ch:setFade(250,1000,true) ch:setPos(goal) end
+            ch:play()
+        end)
+        if success then
+            voice.channel,voice.spatial,voice.status=ch,spatial,"Speaking"
+            bubble.untilTime=timer.curtime()+8
+        else
+            pcall(stopChannel,ch)
+            speechError("Audio unavailable. Try another voice.")
+        end
+    end)
+    if not ok then voice.loading=nil speechError("Speech playback could not start.") end
+end
+net.receive("bolt_voice_error",function()
+    quiet()
+    speechError(net.readString():sub(1,96))
+end)
+net.receive("bolt_spoken",function()
+    quiet()
+    local id,provider=net.readUInt(16),net.readUInt(2)
+    if provider==0 then voice.status="Stopped" return end
+    local line=net.readString()
+    showBubble(line)
+    if provider==3 then
+        voice.stream=id
+        voice.loading=timer.curtime()+35
+        voice.status="Waiting for DECtalk..."
+        return
+    end
+    local encoded=http.urlEncode(line)
+    if provider==1 then
+        loadSpeech("https://translate.google.com/translate_tts?ie=utf-8&client=tw-ob&tl=en&q="..encoded,true)
+    else
+        loadSpeech("https://sam.seofernando.com/speak?text="..encoded.."&mouth=128&throat=128&speed=72&pitch=64",true)
+    end
+end)
+net.receive("bolt_voice_wav",function()
+    local id=net.readUInt(16)
+    if voice.stream~=id then return end
+    if not net.canReadStream() then quiet() speechError("Audio stream busy.") return end
+    local serial=voice.serial
+    local ok=pcall(net.readStream,function(data)
+        if serial~=voice.serial or voice.stream~=id then return end
+        voice.stream,voice.loading=nil,nil
+        if not validWav(data) then speechError("Invalid DECtalk audio.") return end
+        local path="bolt_dec_"..chip():entIndex().."_"..(id%2)..".wav"
+        if not hasPermission("file.write",path) or not hasPermission("bass.loadFile") then
+            speechError("Allow file write and local BASS audio.") return
+        end
+        if not pcall(file.write,path,data) then speechError("Could not save DECtalk audio.") return end
+        loadSpeech("data/sf_filedata/"..path,false)
+    end)
+    if not ok then quiet() speechError("Audio stream failed.") end
+end)
+hook.add("think","bolt_voice",function()
+    if not voice.token and not voice.loading and not voice.channel and not voice.pending then return end
+    local now=timer.curtime()
+    if now<voice.poll then return end
+    voice.poll=now+0.2
+    if voice.loading and now>voice.loading then quiet() speechError("Audio timed out.") end
+    if voice.channel then
+        local ok,playing=pcall(function()
+            local ch=voice.channel
+            if not ch:isValid() or not ch:isPlaying() then return false end
+            if voice.spatial then ch:setPos(goal) end
+            return true
+        end)
+        if not ok or not playing then quiet(true) voice.status="Ready" end
+    end
+    if voice.pending and not voice.token and not voice.loading and not voice.channel then
+        local item=voice.pending
+        if listenMode==0 or now>item.untilTime then voice.pending=nil
+        elseif not voice.typing and now>=(voice.nextAuto or 0) then
+            voice.pending=nil
+            voice.askNearby(item)
+        end
+    end
+    local token=voice.token
+    if not token or player()~=owner() then return end
+    if now-voice.sent>70 then
+        finishQuestion()
+        voice.status="Timed out. Start BOLT Voice."
+        return
+    end
+    if voice.heartbeat and now>=voice.heartbeat then
+        voice.heartbeat=now+2
+        signalThinking(true)
+    end
+    local ok,data=pcall(file.read,replyPath)
+    if not ok then finishQuestion() voice.status="Unable to read local reply." return end
+    if not data or #data>1200 or data:sub(1,#token+1)~=token.."|" then
+        if now-voice.sent>5 then voice.status="Waiting... Is BOLT Voice running?" end
+        return
+    end
+    local sep=string.find(data,"|",#token+2,true)
+    if not sep then return end
+    local kind=data:sub(#token+2,sep-1)
+    finishQuestion()
+    if voice.auto and listenMode==0 then return end
+    voice.reply=data:sub(sep+1)
+    voice.status=kind=="error" and "LM Studio unavailable" or (kind=="text" and "Windows voice unavailable" or "Ready")
+    if kind=="voice" or kind=="text" or kind=="reply" then
+        if voice.requestProvider~=4 then
+            share(voice.requestProvider,voice.reply)
+        else
+            showBubble(voice.reply)
+            if kind=="voice" then
+                loadSpeech("data/sf_filedata/bolt_voice_"..(tonumber(token:sub(-1))%2)..".wav",false)
+            end
+        end
+    end
+end)
+
+if player()==owner() then
+    local open,held,nextClick=false,false,0
+    local failureUntil,notice=0,0
+    local testUntil,testResult=0,0
+    local audioStatus={"Sent from chassis","Sent from position","Dog sound missing","Sound limit reached",
+        "Sound permission denied","Waiting for BOLT","Check console for error"}
+    net.receive("bolt_audio_result",function()
+        testResult=net.readUInt(3)
+        testUntil=timer.curtime()+4
+        failureUntil=0
+    end)
+    local names={"Follow","Stay","Lie down","Recall","Wander","Defense","Flashlight"}
+    local hints={"Walk with me","Hold position","Fold legs and rest","Return to me and follow"}
+    local defenseHints={[0]="Arm Wire turret against NPCs","Scanning for NPCs","Tracking NPC",
+        "Wire turret unavailable","Find permission denied","Firing paused","Wire error - check console","Braking to aim"}
+    local page=1
+    local tabs={"Controls","Defense","Paint"}
+    local function paintPos(i)
+        return 16+(i-1)%2*168,88+math.floor((i-1)/2)*67
+    end
+    local rangeLabels={"Short","Medium","Long"}
+    local label=render.createFont("Roboto",19,700)
+    local small=render.createFont("Roboto",15,500)
+    local gold,ink,white,gray=Color(255,195,28),Color(16,20,26),Color(244,247,250),Color(171,182,194)
+    local function access()
+        return hasPermission("render.hud") and hasPermission("input") and hasPermission("input.enablecursor")
+    end
+    local function endTyping()
+        if voice.typing and input.isControlLocked() then pcall(input.lockControls,false) end
+        voice.typing=nil
+    end
+    local function submit(action,item)
+        if voice.token then return end
+        local prompt=item and item.line or voice.draft
+        if action~="clear" and #prompt==0 then
+            voice.status="Type a message first."
+            return
+        end
+        if action=="say" and voice.provider~=4 then
+            quiet()
+            voice.reply=speechText(prompt)
+            if not item then voice.draft="" end
+            share(voice.provider,voice.reply)
+            return
+        end
+        if not hasPermission("file.read",replyPath) or not hasPermission("file.write",requestPath) then
+            voice.status="Allow File Read and File Write."
+            return
+        end
+        quiet()
+        voice.auto=item~=nil and not item.reaction
+        voice.requestProvider=voice.provider
+        local token=tostring(math.random(10000000,99999999))..tostring(voice.serial%10)
+        local command=action=="ask" and voice.provider~=4 and "reply" or action
+        if item and action=="ask" then
+            command=voice.provider==4 and "nearvoice" or "nearby"
+            prompt=item.speaker.."|"..item.line
+        end
+        local message=token.."|"..command.."|"..(state or 0).."|"..prompt
+        if not pcall(file.write,requestPath,message) then voice.status="Could not write local request." return end
+        voice.token,voice.sent,voice.poll=token,timer.curtime(),0
+        voice.reacting=item and item.reaction
+        if action=="ask" then
+            voice.heartbeat=voice.sent+2
+            signalThinking(true)
+        end
+        voice.status=action=="ask" and "Waiting for LM Studio..." or "Waiting for local voice..."
+        if not item then voice.draft="" end
+    end
+    voice.askNearby=function(item)
+        voice.nextAuto=timer.curtime()+5
+        submit("ask",item)
+    end
+    local reactions={
+        {"Someone just picked you up.", "Oh! Where are we going?", "I have four legs, you know.", "Airborne! Please mind the landing."},
+        {"Someone just bumped you sideways.", "Hey, watch the paint!", "Easy there, I'm walking here.", "Was that a push or a very enthusiastic pat?"},
+        {"A hard shove just knocked you off balance.", "Whoa! Four paws down, please!", "Oof! Give me a second.", "My balance sensors have a complaint."}
+    }
+    net.receive("bolt_reaction",function()
+        local lines=reactions[net.readUInt(2)]
+        local now=timer.curtime()
+        if not lines or voice.reactions==0 or voice.token or voice.pending or voice.typing
+            or voice.loading or voice.channel or now<(voice.nextAuto or 0) then return end
+        voice.nextAuto=now+4
+        if voice.reactions==2 then
+            -- Reserve an isolated conversation slot for physical events.
+            submit("ask",{reaction=true,speaker=0,line=lines[1].." React in one short, playful sentence."})
+        else
+            local index=math.random(2,#lines)
+            if lines.last==index then index=index==#lines and 2 or index+1 end
+            lines.last=index
+            submit("say",{reaction=true,line=lines[index]})
+        end
+    end)
+    net.receive("bolt_heard",function()
+        if listenMode==0 then return end
+        local speaker=net.readUInt(32)
+        local line=speechText(net.readString())
+        if #line==0 then return end
+        -- Keep just the most recent follow-up while BOLT is busy.
+        voice.pending={speaker=speaker,line=line,untilTime=timer.curtime()+14}
+    end)
+    -- The same three chat-box events as the TTS chips drive the local
+    -- indicator. Neither a draft nor closing the box submits a question.
+    local publicChat,chatRadius=false,nil
+    hook.add("StartChat","bolt_chat_open",function(team)
+        publicChat,chatRadius=not team,nil
+    end)
+    hook.add("ChatTextChanged","bolt_chat_text",function(raw)
+        if not publicChat then return end
+        local _,radius=nearbyLine(raw,listenMode)
+        chatRadius=radius
+    end)
+    hook.add("FinishChat","bolt_chat_close",function()
+        publicChat,chatRadius=false,nil
+    end)
+    local function typeKey(key)
+        if not input.isControlLocked() or key==KEY.ESCAPE or key==KEY.LALT or key==KEY.RALT then
+            endTyping() voice.status="Cancelled" return
+        end
+        if key==KEY.BACKSPACE then voice.draft=voice.draft:sub(1,-2) return end
+        if key==KEY.ENTER then
+            local action=voice.typing
+            endTyping()
+            submit(action)
+            return
+        end
+        local char=key==KEY.SPACE and " " or (key==KEY.SLASH and "/" or input.getKeyName(key))
+        if char and #char==1 and #voice.draft<200 then
+            char=string.lower(char)
+            if input.isShiftDown() then
+                char=({["1"]="!",["/"]="?",["."]=">",[","]="<",[";"]=":",["-"]="_",["9"]="(",["0"]=")"})[char] or string.upper(char)
+            end
+            voice.draft=voice.draft..char
+        end
+    end
+    local function voiceClick(id)
+        if id==43 then
+            voice.reactions=(voice.reactions+1)%3
+            if voice.reacting then finishQuestion() end
+            voice.status=({[0]="Grab and push reactions off","Quick grab and push reactions","LM Studio grab and push reactions"})[voice.reactions]
+        elseif id==42 then
+            if net.getBytesLeft()<48 then voice.status="Network busy. Try again." return end
+            listenMode=(listenMode+1)%3
+            voice.pending=nil
+            if voice.auto then finishQuestion() end
+            net.start("bolt_listen")
+            net.writeUInt(listenMode,2)
+            net.send()
+            voice.status=listenMode==0 and "Nearby chat off" or "Listening near BOLT"
+        elseif id==36 then
+            endTyping() finishQuestion() quiet() voice.pending=nil voice.status="Stopped"
+            share(0)
+        elseif id>=38 and id<=41 then
+            if voice.token or voice.typing then voice.status="Finish or stop this line first." return end
+            voice.provider=id-37
+            voice.status="Ready"
+        elseif not voice.token and not voice.typing then
+            if id==37 then voice.pending=nil submit("clear") return end
+            if not hasPermission("input.lockcontrols") then voice.status="Allow Input Lock Controls." return end
+            if input.isControlLocked() or not input.canLockControls() or not pcall(input.lockControls,true) then
+                voice.status="Input busy. Retry in a few seconds." return
+            end
+            voice.typing=id==34 and "ask" or "say"
+            voice.status=(id==34 and "Ask BOLT" or "Say").."   /   Enter sends, Alt cancels"
+        end
+    end
+    local function close()
+        endTyping()
+        if open then
+            open=false
+            pcall(input.enableCursor,false)
+        end
+    end
+    local function sendDrive(gas,turn)
+        if net.getBytesLeft()<=32 then return end
+        net.start("bolt_drive")
+        net.writeUInt(gas+1,2)
+        net.writeUInt(turn+1,2)
+        net.send()
+        camera.gas,camera.turn,camera.pulse=gas,turn,timer.curtime()+0.1
+    end
+    local function stopDriving()
+        if not camera.driving then return end
+        camera.driving=false
+        if input.isControlLocked() then pcall(input.lockControls,false) end
+        sendDrive(2,2)
+    end
+    local function setCamera(active)
+        if not active then stopDriving() end
+        camera.active=active
+        camera.renew=timer.curtime()+1
+        if net.getBytesLeft()>32 then
+            net.start("bolt_camera")
+            net.writeUInt(active and 1 or 0,1)
+            net.send()
+        end
+    end
+    local function cameraReady()
+        return state==7 and camera.eye and timer.curtime()-camera.received<1
+            and render.isHUDActive() and hasPermission("render.calcview") and player():isAlive()
+    end
+    hook.add("calcview","bolt_headcam",function()
+        if camera.active and cameraReady() then
+            return {origin=camera.eye,angles=camera.angle,fov=90,znear=1,drawviewer=true}
+        end
+    end)
+    local function toggle()
+        if camera.active then setCamera(false) return end
+        if open then close() return end
+        if not access() or not render.isHUDActive() then
+            if timer.curtime()>=notice then
+                notice=timer.curtime()+10
+                pcall(printConsole,"BOLT | Enable HUD, input and cursor permissions, then press E on the processor.")
+            end
+            return
+        end
+        if input.isGameUIVisible() or input.getCursorVisible() then return end
+        held=input.isMouseDown(MOUSE.MOUSE1)
+        page=1
+        input.enableCursor(true)
+        open=true
+        failureUntil=0
+    end
+    net.receive("bolt_menu",toggle)
+    net.receive("bolt_result",function()
+        local result=net.readUInt(3)
+        if result==0 then failureUntil=timer.curtime()+3
+        else state=result failureUntil=0 end
+    end)
+    hook.add("inputPressed","bolt_keys",function(key)
+        if voice.typing then typeKey(key) return end
+        if key==KEY.ESCAPE then
+            if camera.active then setCamera(false) end
+            close()
+        elseif camera.active and key==KEY.R and not player():isTyping() and cameraReady() then
+            if camera.driving then stopDriving()
+            elseif not hasPermission("input.lockcontrols") then
+                camera.notice="Allow Input Lock Controls to drive"
+            elseif input.isControlLocked() or not input.canLockControls() or not pcall(input.lockControls,true) then
+                camera.notice="Input lock busy or cooling down. Retry R"
+            else
+                camera.driving,camera.notice=true,nil
+                sendDrive(0,0)
+            end
+        elseif key==KEY.B and hasPermission("input") and input.isShiftDown() and not player():isTyping() then
+            toggle()
+        end
+    end)
+    hook.add("removed","bolt_cursor",function()
+        close()
+        quiet()
+        if camera.driving and input.isControlLocked() then pcall(input.lockControls,false) end
+    end)
+    local function layout()
+        local w,h=render.getGameResolution()
+        local x,y=math.floor(w/2)-180,math.max(0,math.min(math.floor(h/2)-215,h-482))
+        local mx,my=input.getCursorPos()
+        mx,my=mx-x,my-y
+        if mx>=310 and mx<346 and my>=14 and my<50 then return x,y,8 end
+        if my>=14 and my<50 then
+            if mx>=12 and mx<85 then return x,y,33 end
+            for i=1,#tabs do
+                local left=89+(i-1)*73
+                if mx>=left and mx<left+69 then return x,y,9+i end
+            end
+        end
+        if page==4 then
+            if my>=426 and my<468 then
+                if mx>=16 and mx<176 then return x,y,42 end
+                if mx>=184 and mx<344 then return x,y,43 end
+            end
+            if my>=187 and my<217 and mx>=16 and mx<344 and (mx-16)%83<79 then
+                return x,y,38+math.floor((mx-16)/83)
+            end
+            if mx>=16 and mx<344 and (mx<176 or mx>=184) then
+                if my>=65 and my<109 then return x,y,mx<176 and 34 or 35 end
+                if my>=376 and my<414 then return x,y,mx<176 and 36 or 37 end
+            end
+            return x,y,0
+        end
+        if page==3 then
+            for i=1,#schemes do
+                local left,top=paintPos(i)
+                if mx>=left and mx<left+160 and my>=top and my<top+61 then return x,y,18+i end
+            end
+            return x,y,0
+        end
+        if page==2 then
+            if mx>=16 and mx<344 and my>=62 and my<112 then return x,y,6 end
+            for i=1,3 do
+                local top=145+(i-1)*57
+                if mx>=16 and mx<344 and my>=top and my<top+51 then return x,y,12+i end
+                local left=16+(i-1)*111
+                if mx>=left and mx<left+106 and my>=347 and my<410 then return x,y,15+i end
+            end
+            return x,y,0
+        end
+        if mx>=16 and mx<344 and my>=434 and my<470 then return x,y,32 end
+        if mx>=16 and mx<118 and my>=389 and my<421 then return x,y,7 end
+        if state==7 and mx>=126 and mx<344 and my>=389 and my<421 then return x,y,31 end
+        local row=math.floor((my-61)/46)
+        if mx>=16 and mx<344 and row>=0 and row<#names and (my-61)%46<42 then
+            if row==4 then
+                if (mx-16)%111>=106 then return x,y,0 end
+                return x,y,mx<127 and 5 or (mx<238 and 29 or 30)
+            end
+            return x,y,row==6 and 9 or row+1
+        end
+        return x,y,0
+    end
+    local function box(x,y,w,h,color)
+        render.setColor(color)
+        render.drawRoundedBox(8,x,y,w,h)
+    end
+    local function text(font,x,y,s,c,align)
+        render.setFont(font)
+        render.setColor(c)
+        render.drawSimpleText(x,y,s,align or 0,1)
+    end
+    -- Use the existing pose stream even when the chassis is outside the
+    -- owner's visible area. No entity lookup, extra packets or traces.
+    local function drawLocator()
+        local w,h=render.getGameResolution()
+        if w<200 or h<120 then return end
+        local eye=render.getEyePos()
+        local point=goal+up*18
+        if bubble.h and bubble.h:isValid() and bubble.height then
+            point=bubble.h:getPos()+up*(bubble.height+2)
+        end
+        local screen=point:toScreen()
+        local x,y=screen.x,screen.y
+        local dx,dy=0,1
+        if screen.visible and x>=78 and x<=w-78 and y>=60 and y<=h-12 then
+            y=y-32
+        else
+            -- Project onto the camera axes instead of mirroring points
+            -- behind the viewer. Straight behind defaults to the bottom.
+            local view=render.getAngles()
+            local offset=point-eye
+            dx,dy=offset:dot(view:getRight()),-offset:dot(view:getUp())
+            local length=math.sqrt(dx*dx+dy*dy)
+            if length<0.01 then dx,dy=0,1 else dx,dy=dx/length,dy/length end
+            local scale=1/math.max(math.abs(dx)/(w/2-98),math.abs(dy)/(h/2-46))
+            x,y=w/2+dx*scale,h/2+dy*scale
+        end
+        local edge=1/math.max(math.abs(dx)/68,math.abs(dy)/14)
+        local ax,ay=x+dx*(edge+3),y+dy*(edge+3)
+        render.setMaterial()
+        render.setColor(gold)
+        render.drawPoly({{x=ax+dx*13,y=ay+dy*13},{x=ax-dy*8,y=ay+dx*8},{x=ax+dy*8,y=ay-dx*8}})
+        box(x-68,y-14,136,28,ink)
+        text(label,x-58,y,"BOLT",gold)
+        local distance=math.floor((goal-owner():getPos()):getLength()+0.5)
+        text(small,x+58,y,distance.." u",white,2)
+    end
+    local function drawDefense(x,y,hover)
+        local armed=defense>0
+        local function choice(left,top,w,h,id,active)
+            box(left,top,w,h,active and gold or (hover==id and Color(61,73,87) or Color(35,42,51)))
+            return active and ink or white,active and ink or gray
+        end
+        local fg,sub=choice(x+16,y+62,328,50,6,armed)
+        text(label,x+30,y+77,"Defense",fg)
+        text(small,x+30,y+97,defenseHints[defense],sub)
+        text(label,x+330,y+87,armed and "ON" or "OFF",fg,2)
+        text(small,x+18,y+129,"WEAPON",gray)
+        text(small,x+18,y+330,"TARGETING RANGE  /  SOURCE UNITS",gray)
+        for i,w in ipairs(weapons) do
+            local top=y+145+(i-1)*57
+            fg,sub=choice(x+16,top,328,51,12+i,i==weaponId)
+            text(label,x+30,top+16,w.name,fg)
+            local damage=w.count>1 and w.count.." x "..w.damage or tostring(w.damage)
+            text(small,x+30,top+36,damage.." damage   /   "..w.delay.."s between shots",sub)
+            text(small,x+330,top+16,w.ranges[rangeId].." u",fg,2)
+            local left=x+16+(i-1)*111
+            fg,sub=choice(left,y+347,106,63,15+i,i==rangeId)
+            text(small,left+53,y+365,rangeLabels[i],sub,1)
+            text(label,left+53,y+389,tostring(weapons[weaponId].ranges[i]),fg,1)
+        end
+    end
+    local function drawPaint(x,y,hover)
+        text(small,x+18,y+71,"SHELL  /  TRIM  /  SENSOR",gray)
+        for i,scheme in ipairs(schemes) do
+            local left,top=paintPos(i)
+            left,top=x+left,y+top
+            local active=i==schemeId
+            box(left,top,160,61,active and gold or (hover==18+i and Color(61,73,87) or Color(35,42,51)))
+            text(label,left+11,top+15,scheme[1],active and ink or white)
+            if active then text(small,left+149,top+15,"ON",ink,2) end
+            box(left+8,top+28,144,26,ink)
+            for j=1,3 do
+                local c=scheme[j+1]
+                local offset=j==1 and 11 or (j==2 and 88 or 123)
+                box(left+offset,top+31,j==1 and 74 or (j==2 and 32 or 26),20,Color(c[1],c[2],c[3]))
+            end
+        end
+    end
+    local function drawVoice(x,y,hover)
+        local function button(id,left,top,h,caption)
+            local active=hover==id or (id==34 and voice.typing=="ask") or (id==35 and voice.typing=="say")
+            box(x+left,y+top,160,h,active and gold or Color(44,51,60))
+            text(label,x+left+80,y+top+h/2,caption,active and ink or white,1)
+        end
+        button(34,16,65,44,"Ask BOLT")
+        button(35,184,65,44,"Say")
+        text(small,x+18,y+128,voice.status,gold)
+        box(x+16,y+146,328,36,Color(35,42,51))
+        local draft=voice.draft:sub(-28)..(voice.typing and "_" or "")
+        text(small,x+26,y+164,draft~="" and draft or "Ask the local AI or speak a typed line",white)
+        for i,name in ipairs({"Google","SAM","DECtalk","Local"}) do
+            local left=x+16+(i-1)*83
+            local active=voice.provider==i
+            box(left,y+187,79,30,active and gold or (hover==37+i and Color(61,73,87) or Color(35,42,51)))
+            text(small,left+39,y+202,name,active and ink or white,1)
+        end
+        text(small,x+18,y+232,voice.provider==4 and "Private   /   Windows voice on this PC" or "Nearby players   /   Public TTS service",gold)
+        if voice.cached~=voice.reply then
+            voice.cached,voice.lines=voice.reply,{}
+            render.setFont(small)
+            local line=""
+            for word in string.gmatch(voice.reply,"%S+") do
+                local nextLine=line=="" and word or line.." "..word
+                if render.getTextSize(nextLine)>316 then
+                    if line~="" then voice.lines[#voice.lines+1]=line end
+                    line=render.getTextSize(word)>316 and "..." or word
+                else line=nextLine end
+                if #voice.lines>=6 then break end
+            end
+            voice.lines[#voice.lines+1]=line
+        end
+        for i,line in ipairs(voice.lines) do text(small,x+18,y+236+i*18,line,white) end
+        button(36,16,376,38,"Stop")
+        button(37,184,376,38,"Clear memory")
+        box(x+16,y+426,160,42,hover==42 and Color(61,73,87) or Color(35,42,51))
+        text(label,x+28,y+439,"Nearby chat",white)
+        text(small,x+28,y+456,({[0]="Off","All within 1,000 u","Name only"})[listenMode],listenMode==0 and gray or gold)
+        box(x+184,y+426,160,42,hover==43 and Color(61,73,87) or Color(35,42,51))
+        text(label,x+196,y+439,"Reactions",white)
+        text(small,x+196,y+456,({[0]="Off","Quick lines","LM Studio"})[voice.reactions],voice.reactions==0 and gray or gold)
+    end
+    hook.add("drawhud","bolt_controls",function()
+        if publicChat and listenMode~=0 and chatRadius and goal and goal:getDistanceSqr(player():getPos())<=chatRadius^2 then
+            box(22,94,228,30,ink)
+            text(small,34,109,"BOLT   /   Listening on send",gold)
+        end
+        if camera.active then
+            box(22,22,420,60,ink)
+            text(label,34,40,"BOLT",gold)
+            text(small,94,40,camera.driving and "DRIVING    /    R or Alt to release    /    Shift+B to exit" or "HEAD CAM    /    R to drive    /    Shift+B to exit",white)
+            text(small,34,64,camera.driving and "W/S  Forward / reverse      A/D  Turn      Defense paused" or (camera.notice or "Mapwide Wander"),gray)
+            return
+        elseif state==7 and goal and hasPermission("render.hud") then drawLocator() end
+        if not open or not access() then return end
+        local x,y,hover=layout()
+        box(x,y,360,(page==1 or page==4) and 482 or 430,ink)
+        box(x+12,y+14,73,36,page==4 and gold or (hover==33 and Color(61,73,87) or Color(35,42,51)))
+        text(small,x+48,y+32,"Voice",page==4 and ink or white,1)
+        for i,tab in ipairs(tabs) do
+            local left=x+89+(i-1)*73
+            local active=i==page
+            box(left,y+14,69,36,active and gold or (hover==9+i and Color(61,73,87) or Color(35,42,51)))
+            text(small,left+34,y+32,tab,active and ink or white,1)
+        end
+        box(x+310,y+14,36,36,hover==8 and gold or Color(44,51,60))
+        text(label,x+328,y+32,"X",hover==8 and ink or white,1)
+        if page==2 then drawDefense(x,y,hover) return end
+        if page==3 then drawPaint(x,y,hover) return end
+        if page==4 then drawVoice(x,y,hover) return end
+        local navText=({[0]="Off",[1]="On",[2]="No mesh - local",[3]="Local fallback"})[navStatus]
+        box(x+16,y+434,328,36,hover==32 and Color(61,73,87) or Color(35,42,51))
+        text(label,x+30,y+452,"Navmesh",white)
+        text(small,x+330,y+452,navText,navStatus==0 and gray or gold,2)
+        for i,name in ipairs(names) do
+            local top=y+61+(i-1)*46
+            if i==5 then
+                for j=0,2 do
+                    local left=x+16+j*111
+                    local selected=state==5+j
+                    local id=j==0 and 5 or 28+j
+                    box(left,top,106,42,selected and gold or (hover==id and Color(61,73,87) or Color(35,42,51)))
+                    text(label,left+53,top+12,({"Wander","Extended","Mapwide"})[j+1],selected and ink or white,1)
+                    text(small,left+53,top+30,({"105 - 260 u","330 - 900 u","No leash"})[j+1],selected and ink or gray,1)
+                end
+            else
+                local active=(i<5 and state==i) or (i==6 and defense>0) or (i==7 and lampOn)
+                local id=i==7 and 9 or i
+                box(x+16,top,328,42,active and gold or (hover==id and Color(61,73,87) or Color(35,42,51)))
+                text(label,x+31,top+12,name,active and ink or white)
+                local hint=hints[i] or defenseHints[defense]
+                if i==6 then hint=weapons[weaponId].name.."  /  "..weapons[weaponId].ranges[rangeId].." u" end
+                if i==7 then
+                    hint=lampMode==0 and (lampOn and "Dark - beam on" or "Bright - beam off") or "Click to cycle Auto / On / Off"
+                    if beamRetry>timer.curtime() then hint="Light unavailable - retrying" end
+                end
+                text(small,x+31,top+30,hint,active and ink or gray)
+                local flag=i>=6 and (active and "ON" or "OFF") or (active and "ACTIVE" or ">")
+                if i==7 and lampMode==0 then flag="AUTO" end
+                text(small,x+328,top+13,flag,active and ink or gold,2)
+            end
+        end
+        local failed=timer.curtime()<failureUntil
+        local testing=timer.curtime()<testUntil
+        box(x+16,y+389,102,32,hover==7 and gold or Color(44,51,60))
+        text(small,x+67,y+405,"Test sound",hover==7 and ink or white,1)
+        if state==7 and not failed and not testing then
+            local available=cameraReady()
+            local caption=available and "Head camera" or (hasPermission("render.calcview") and "Camera unavailable" or "Allow Render CalcView")
+            box(x+126,y+389,218,32,available and hover==31 and gold or Color(44,51,60))
+            text(small,x+235,y+405,caption,available and (hover==31 and ink or white) or gray,1)
+            return
+        end
+        local status=failed and "Recall needs open ground" or (testing and audioStatus[testResult] or (hullIndex==0 and "Simulated movement" or "Shift + B   /   Toggle controls"))
+        text(small,x+342,y+405,status,(failed or (testing and testResult>2)) and gold or gray,2)
+    end)
+    hook.add("think","bolt_click",function()
+        if camera.active then
+            if not cameraReady() or not hasPermission("input") or input.isGameUIVisible() then
+                setCamera(false)
+                return
+            end
+            if timer.curtime()>=camera.renew then setCamera(true) end
+            if camera.driving then
+                if not input.isControlLocked() or player():isTyping() or input.getCursorVisible() or not hasPermission("input.lockcontrols") then
+                    stopDriving()
+                    return
+                end
+                local gas=(input.isKeyDown(KEY.W) and 1 or 0)-(input.isKeyDown(KEY.S) and 1 or 0)
+                local turn=(input.isKeyDown(KEY.A) and 1 or 0)-(input.isKeyDown(KEY.D) and 1 or 0)
+                if gas~=camera.gas or turn~=camera.turn or timer.curtime()>=camera.pulse then sendDrive(gas,turn) end
+            end
+            return
+        end
+        if not open then return end
+        if voice.typing and not input.isControlLocked() then endTyping() voice.status="Cancelled" end
+        if not access() or not render.isHUDActive() or input.isGameUIVisible() or not input.getCursorVisible() then
+            close()
+            return
+        end
+        local down=input.isMouseDown(MOUSE.MOUSE1)
+        if down and not held then
+            local x,y,id=layout()
+            if id==8 then close()
+            elseif id==33 then page=4
+            elseif id>=34 and id<=43 then voiceClick(id)
+            elseif id==31 then
+                if cameraReady() and timer.curtime()>=failureUntil and timer.curtime()>=testUntil then
+                    close()
+                    setCamera(true)
+                end
+            elseif id>=10 and id<=12 then endTyping() page=id-9
+            elseif id>0 and timer.curtime()>=nextClick and net.getBytesLeft()>32 then
+                nextClick=timer.curtime()+0.2
+                if id>=19 and id<=28 then
+                    net.start("bolt_paint")
+                    net.writeUInt(id-19,4)
+                elseif id>=13 and id<=18 then
+                    net.start("bolt_loadout")
+                    net.writeUInt(id-12,3)
+                else
+                    net.start("bolt_control")
+                    net.writeUInt(id==32 and 10 or (id>=29 and id-21 or (id==9 and 0 or id)),4)
+                end
+                net.send()
+            end
+        end
+        held=down
+    end)
+end
+
+-- Local shapes are extruded along X. The octagonal section gives the
+-- painted shell a bevel, with separate dark rubber and metal inserts.
+local yellow={slot=2}
+local gold={slot=3}
+local black={28,32,39}
+local steel={103,115,129}
+local slate={59,67,78}
+local glass={10,17,26}
+local cyan={slot=4}
+local red={255,64,35}
+local paint={yellow,gold,black,steel,slate,glass,cyan,red}
+for i,c in ipairs(paint) do
+    c.u=((i-1)%4+0.5)/4
+    c.v=(math.floor((i-1)/4)+0.5)/2
+end
+local finish,body,ready
+local atlas="bolt_finish"
+local paintedId,paintFailed
+local function pigment(col)
+    return col.slot and schemes[schemeId][col.slot] or col
+end
+-- A shared paint texture keeps the colors independent of model vertex tint.
+-- Leave the lit vertex-color material in place if the client lacks a target.
+local function paintTexture()
+    if not render.renderTargetExists(atlas) then render.createRenderTarget(atlas) end
+    render.selectRenderTarget(atlas)
+    for i,c in ipairs(paint) do
+        local x,y=c.u*1024-128,c.v*1024-256
+        local rgb=pigment(c)
+        render.setColor(Color(rgb[1],rgb[2],rgb[3]))
+        render.drawRect(x,y,256,512)
+        if c==steel or c==slate then
+            for j=0,511,8 do
+                render.setColor(Color(c[1]+6,c[2]+6,c[3]+6))
+                render.drawRect(x,y+j,256,2)
+            end
+        end
+    end
+    render.selectRenderTarget()
+    if not paintedId then
+        finish:setTextureRenderTarget("$basetexture",atlas)
+        finish:setInt("$vertexcolor",0)
+        finish:recompute()
+    end
+    paintedId=schemeId
+end
+hook.add("renderoffscreen","bolt_paint",function()
+    if not finish or paintedId==schemeId or paintFailed then return end
+    if not pcall(paintTexture) then
+        pcall(render.selectRenderTarget)
+        paintFailed=true
+        pcall(printConsole,"BOLT | Paint texture unavailable. Live color changes disabled.")
+    end
+end)
+local verts={}
+local function tri(a,b,c,col,across)
+    -- Swapping X and Y for the lateral motors reverses their winding.
+    if across then b,c=c,b end
+    local normal=unit((b-a):cross(c-a),up)
+    local rgb=pigment(col)
+    local tint=Color(rgb[1],rgb[2],rgb[3])
+    -- Source draws clockwise front faces. Keep the outward lighting normal.
+    for _,p in ipairs({a,c,b}) do
+        verts[#verts+1]={pos=p,normal=normal,color=tint,
+            u=col.u+p.x/240,v=col.v+(p.z+p.y*0.35)/64}
+    end
+end
+local function shell(x,y,z,l,w,h,col,round,taper,across)
+    local function point(t,u,v)
+        if across then return V(x+u,y+t,z+v) end
+        return V(x+t,y+u,z+v)
+    end
+    local a,b={},{}
+    local n=round and 12 or 8
+    local outline={{1,0.6},{0.72,1},{-0.72,1},{-1,0.6},{-1,-0.6},{-0.72,-1},{0.72,-1},{1,-0.6}}
+    for i=1,n do
+        local t=i*math.pi*2/n
+        local u=(round and math.cos(t) or outline[i][1])*w*0.5
+        local v=(round and math.sin(t) or outline[i][2])*h*0.5
+        a[i]=point(-l/2,u,v)
+        b[i]=point(l/2,u*(taper or 1),v*(taper or 1))
+    end
+    local left,right=point(-l/2,0,0),point(l/2,0,0)
+    for i=1,n do
+        local j=i%n+1
+        tri(a[i],a[j],b[j],col,across)
+        tri(a[i],b[j],b[i],col,across)
+        tri(left,a[j],a[i],col,across)
+        tri(right,b[i],b[j],col,across)
+    end
+end
+-- Slanted block lettering on the two side badges. Build in the viewer's
+-- left-to-right direction on each flank so both read BOLT.
+local function badge(side)
+    local function point(x,z)
+        return V(-side*(x+z*0.12),side*8.63,1+z)
+    end
+    local function bar(x,z,w,h)
+        local a,b=point(x,z),point(x+w,z)
+        local c,d=point(x+w,z+h),point(x,z+h)
+        tri(a,b,c,cyan)
+        tri(a,c,d,cyan)
+    end
+    -- Lightning flash, then B, O, L and T.
+    tri(point(-7.5,-0.25),point(-6.1,-0.25),point(-5.35,1.85),cyan)
+    tri(point(-7.05,-1.85),point(-5.2,0.25),point(-6.65,0.25),cyan)
+    bar(-4.55,-1.55,0.57,3.1)
+    for i=-1,1 do bar(-3.98,i*1.29-0.26,1.62,0.52) end
+    bar(-2.77,0.26,0.55,0.77)
+    bar(-2.77,-1.03,0.63,0.77)
+    bar(-1.55,-1.55,0.57,3.1)
+    bar(0.34,-1.55,0.57,3.1)
+    bar(-0.98,-1.55,1.32,0.54)
+    bar(-0.98,1.01,1.32,0.54)
+    bar(1.56,-1.55,0.59,3.1)
+    bar(2.15,-1.55,1.75,0.55)
+    bar(4.04,1,2.75,0.55)
+    bar(5.12,-1.55,0.59,2.55)
+end
+local function chassisMesh()
+    shell(0,0,0,38,16,11,black)
+    shell(0,0,1.2,30,16.6,10,yellow)
+    shell(0,0,-4.3,28,13,3,slate)
+    shell(-17,0,1,3.6,16,10.5,gold)
+    shell(17,0,1,3.6,16,10.5,yellow,false,0.88)
+    shell(19.5,0,1,4,7,7,black,true)
+    shell(20.5,0,1,1.3,7.4,7.4,steel,true)
+    shell(-1,0,6.3,21,10,1,slate)
+    shell(-1,0,6.9,17,8,0.6,black)
+    for s=-1,1,2 do
+        shell(-19.2,s*4,1,0.6,2,3,red)
+        shell(0,s*6,6.35,23,1.1,1.1,black)
+        shell(0,s*8.35,1,17,0.4,4.8,black)
+        badge(s)
+        for e=-1,1,2 do
+            shell(e*14,s*9,0,4.2,8.5,8.5,black,true,1,true)
+            shell(e*14,s*11,0,1.5,7,7,yellow,true,1,true)
+        end
+    end
+end
+local function thigh()
+    shell(8,0,0,16,4.4,5.8,yellow,false,0.59)
+    shell(1,0,0,5.4,6,6,slate,true,1,true)
+    shell(1,0,0,5.7,4,4,black,true,1,true)
+    shell(8,0,0,5,4.1,1,black)
+    shell(16,0,0,4,4.8,4.8,black,true,1,true)
+    shell(16,0,0,4.3,2.6,2.6,steel,true,1,true)
+end
+local function shin()
+    shell(8.5,0,0,17,2.7,3.2,slate,false,0.48)
+    shell(5,0,0,7,2.9,3.4,black,false,0.73)
+    shell(13,0,0,1.5,2.3,2.3,gold,true)
+    shell(16,0,0,2,2.2,2.2,black,true)
+end
+local function pad()
+    shell(0,0,0,4,3.4,3,black)
+    shell(0,0,-1,4.4,3.7,1.1,glass)
+end
+
+local function headMesh()
+    shell(0.5,0,0,4.5,13.6,8.2,yellow,false,0.94)
+    shell(2.6,0,0,1.3,12.9,7.5,black,false,0.9)
+    shell(3.25,0,0,0.3,11.5,5.4,glass)
+    shell(3.65,0,0,0.85,3.1,3.1,black,true)
+    shell(4.12,0,0,0.25,2.6,2.6,steel,true)
+    shell(4.32,0,0,0.2,2.05,2.05,cyan,true)
+    for s=-1,1,2 do
+        shell(3.5,s*3.5,0,0.5,3.5,3.5,steel,true)
+        shell(3.8,s*3.5,0,0.3,2.8,2.8,glass,true)
+        shell(4,s*3.5,0.2,0.2,1.4,1.4,cyan,true)
+    end
+end
+local builders={chassisMesh,thigh,shin,pad,headMesh}
+-- The bracket tilts with the chassis. The receiver and pump travel on
+-- separate slides so the recoil and the pump stroke can overlap.
+local function bracket()
+    shell(0,0,8,11,10,2.6,black)
+    shell(0,0,9.6,8,8,1.6,gold)
+    shell(0,0,11.5,5,5,3.2,steel)
+    shell(0,0,13,6,6,2.2,black)
+end
+local function shotgun()
+    shell(-4,0,-0.7,16,4.7,5.1,black)
+    shell(-5,0,0,13,4.9,3.4,slate)
+    shell(-10,0,-0.5,3.6,5.1,4.6,yellow)
+    shell(-12.4,0,-0.4,1.3,4.8,4.4,black)
+    shell(-2,0,2,9,2.6,0.9,steel)
+    for i=-3,2 do shell(i*1.3-1.5,0,2.6,0.75,2.8,0.55,black) end
+    shell(-2,-2.5,0.1,5,0.32,1.4,glass)
+    shell(-1.6,-2.7,0.1,2.3,0.28,0.8,gold)
+    shell(13.5,0,0,22.6,2.6,2.6,slate,true)
+    shell(13,0,-2.45,20,2.1,2.1,black,true)
+    shell(22.6,0,-2.45,1.6,2.3,2.3,steel,true)
+    shell(20,0,-1.15,1.4,2.95,5.5,black)
+    shell(23.5,0,0,2.8,3.1,3.1,steel,true)
+    shell(24.98,0,0,0.18,2.3,2.3,glass,true)
+    shell(22,0,1.9,1,0.7,1.2,red)
+end
+local function pump()
+    shell(12.5,0,-2.35,10,4,3.65,gold)
+    for i=0,6 do shell(8.6+i*1.3,0,-2.35,0.65,4.25,3.9,black) end
+end
+local function smg()
+    shell(-1,0,0,19,5.2,5,black)
+    shell(-6,0,0,8,5.5,4.6,gold)
+    shell(5,0,-3.4,5,3.2,5.5,slate)
+    shell(5,0,-6,5.5,3.6,1,black)
+    shell(12,0,0,11,2.3,2.3,steel,true)
+    shell(11,0,0,7,3.8,3.8,black,true)
+    for i=1,3 do shell(8+i*1.6,0,0,0.55,4,4,slate,true) end
+    shell(17.1,0,0,1.6,3.2,3.2,black,true)
+    shell(17.95,0,0,0.1,1.8,1.8,glass,true)
+    shell(1,0,2.8,6,2.8,0.9,steel)
+    shell(2,0,3.8,1.8,2.5,2.2,black)
+    shell(3,0,4,0.3,1.6,1.3,cyan)
+end
+local function rifle()
+    shell(-3,0,0,22,4.1,4.2,slate)
+    shell(-11,0,0,7,4.5,4.5,black)
+    shell(-8,0,0,1.2,4.7,4.7,yellow)
+    shell(9,0,0,10,3.5,3.6,black)
+    shell(20,0,0,16,1.8,1.8,steel,true)
+    shell(26,0,0,5.8,3,3,black,true)
+    shell(28.95,0,0,0.1,1.9,1.9,glass,true)
+    for i=-1,1,2 do shell(i*4,0,2.7,1.6,2.8,2.5,black) end
+    shell(0,0,4.4,14,2.9,2.9,black,true)
+    shell(6,0,4.4,4,4,4,slate,true)
+    shell(8.1,0,4.4,0.3,3.1,3.1,cyan,true)
+    shell(-6,0,4.4,2.8,3.6,3.6,slate,true)
+end
+local function boltSlide()
+    shell(1,-2.45,0.3,6,0.9,1.2,steel)
+    shell(-1,-3,0.3,1.6,1.8,1.4,black)
+end
+local weaponBuilders={{bracket,shotgun,pump},{bracket,smg,boltSlide},{bracket,rifle,boltSlide}}
+local builtWeapon=1
+local models,parts,legs={},{},{}
+local function configure(h,id)
+    if h:getSuppressEngineLighting() then h:suppressEngineLighting(false) end
+    -- Keep each limb's bounds large enough to include the chassis as it moves.
+    h:setRenderBounds(V(-64,-64,-64),V(64,64,64))
+    h:setMesh(models[id])
+    h:setMeshMaterial(finish)
+end
+local function part(slot,id)
+    local h=hologram.create(goal,A(0,0,0),"models/hunter/blocks/cube025x025x025.mdl",V(1,1,1))
+    if not h or not h:isValid() then error("Hologram creation failed") end
+    local ok,err=pcall(configure,h,id)
+    if not ok then
+        if h:isValid() then h:remove() end
+        error(err)
+    end
+    parts[slot]=h
+    return h
+end
+local function clean()
+    for _,h in pairs(parts) do if h:isValid() then h:remove() end end
+    for _,m in ipairs(models) do m:destroy() end
+    models,parts,legs,verts={},{},{},{}
+    body,ready=nil,false
+end
+hook.add("removed","bolt_clear",clean)
+local function build()
+    if not finish then
+        finish=material.create("VertexLitGeneric")
+        finish:setTexture("$basetexture","models/debug/debugwhite")
+        finish:setInt("$flags",0)
+        finish:setInt("$model",1)
+        finish:setInt("$vertexcolor",1)
+        finish:setInt("$vertexalpha",0)
+        finish:setInt("$selfillum",0)
+        finish:setInt("$additive",0)
+        finish:setInt("$emissiveblendenabled",0)
+        finish:setInt("$phong",0)
+        finish:setInt("$nocull",0)
+        finish:setInt("$translucent",0)
+        finish:setInt("$ignorez",0)
+        finish:recompute()
+    end
+    -- Spread mesh creation over several frames and reuse the same limb meshes.
+    local i=#models+1
+    if builders[i] then
+        builders[i]()
+        models[i]=mesh.createFromTable(verts)
+        verts={}
+        return
+    end
+    body=part(1,1)
+    for j=1,4 do
+        local slot=2+(j-1)*3
+        legs[j]={upper=part(slot,2),lower=part(slot+1,3),paw=part(slot+2,4)}
+    end
+    part(14,5)
+    ready=true
+end
+local function link(h,a,b)
+    if not h:isValid() or not validPoint(a) or not validPoint(b) then return end
+    local d=b-a
+    if d:getLength()<0.001 then return end
+    -- atan2 avoids asin rounding outside [-1,1] on nearly vertical links.
+    local xy=math.sqrt(d.x*d.x+d.y*d.y)
+    local p=math.deg(math.atan2(-d.z,xy))
+    local y=xy>0.00001 and math.deg(math.atan2(d.y,d.x)) or 0
+    if not finite(p) or not finite(y) then return end
+    h:setPos(a)
+    h:setAngles(A(p,y,0))
+end
+local function probe(p)
+    local hit=trace.line(p+up*5,p-up*48,blocksMotion,MASK.SOLID)
+    if hit.Hit and not hit.StartSolid and not hit.AllSolid and not hit.HitSky and validPoint(hit.HitPos)
+        and hit.HitNormal.z>0.5 and hit.HitPos.z<=p.z-5 then
+        return hit.HitPos+up*1.55
+    end
+end
+local function touchdown(p,hip)
+    local contact=probe(p)
+    if contact then return contact end
+    -- A stride can lead into a wall. Try under the hip, then just inside
+    -- the shoulder before using a hanging pose over empty space.
+    return probe(hip) or probe(hip+(goal-hip)*0.35) or hip-up*28
+end
+local function poseLeg(leg,hip,forward,aim,now,allowed,reset,lead,bodyUp)
+    local stance=hip+forward*(state==3 and 7 or 1)
+    if tucking then
+        leg.start,leg.tucked=nil,true
+        leg.foot=hip+forward*6-bodyUp*6
+    elseif reset or not leg.foot then
+        leg.tucked=false
+        leg.foot,leg.start=touchdown(stance,hip),nil
+        leg.check=now+0.2
+    elseif leg.tucked then
+        -- Extend the folded leg toward its new contact point on landing.
+        leg.tucked=false
+        leg.start,leg.from,leg.to=now,leg.foot,touchdown(stance,hip)
+        leg.duration,leg.lift,leg.check=0.14,0,now+0.18
+    end
+    if not tucking and not leg.start and (allowed or hip:getDistanceSqr(leg.foot)>31*31) then
+        local diff=stance-leg.foot
+        local moving=diff.x*diff.x+diff.y*diff.y>6.25
+        if moving or now>=leg.check then
+            leg.check=now+0.22
+            local target=touchdown(stance+lead,hip)
+            if moving or math.abs(target.z-leg.foot.z)>0.3 then
+                leg.start,leg.from,leg.to=now,leg.foot,target
+                leg.duration=0.17-velocity*0.00048
+                -- Sample the middle of the stride so a narrow curb between
+                -- level footholds still lifts the paw.
+                local middle=(leg.from+target)*0.5
+                local obstacle=probe(V(middle.x,middle.y,hip.z)) or middle
+                local rise=math.abs(target.z-leg.from.z)
+                leg.lift=state==3 and 2 or math.min(16,math.max(5+rise*0.65,obstacle.z-middle.z+3))
+            end
+        end
+    end
+    if leg.start then
+        local t=math.min(1,(now-leg.start)/leg.duration)
+        local blend=t*t*(3-2*t)
+        leg.foot=leg.from+(leg.to-leg.from)*blend+up*(math.sin(t*math.pi)*leg.lift)
+        if t>=1 then leg.start=nil end
+    end
+    -- Two-link inverse kinematics. Project the rearward bend direction
+    -- onto the plane normal to the hip-to-paw line.
+    if not validPoint(leg.foot) then
+        leg.foot,leg.start,leg.check=hip-up*28,nil,now
+    end
+    -- A planted leg can reuse its last pose while the head looks around.
+    -- Keep returning its actual endpoint for the independent support checks.
+    if not reset and not tucking and not leg.start and leg.cachedPaw
+        and leg.cachedFoot==leg.foot and leg.cachedHip:getDistanceSqr(hip)<0.0025
+        and math.abs(wrap(leg.cachedYaw-aim.y))<0.15 and leg.paw:isValid() then
+        return leg.cachedPaw
+    end
+    leg.cachedPaw=nil
+    local axis=leg.foot-hip
+    local dist=axis:getLength()
+    axis=dist>0.001 and axis/dist or -up
+    local bend=axis*axis:dot(forward)-forward
+    if bend:getLength()<0.001 then bend=axis*axis.z-up end
+    bend=unit(bend,V(1,0,0))
+    -- Clamp the actual endpoint as well as the knee calculation. The two
+    -- rigid meshes stay 16 and 17 units long even if the floor drops away.
+    local reach=math.max(4,math.min(32.5,dist))
+    local paw=hip+axis*reach
+    local along=(reach*reach+16*16-17*17)/(2*reach)
+    local knee=hip+axis*along+bend*math.sqrt(math.max(0,256-along*along))
+    link(leg.upper,hip,knee)
+    link(leg.lower,knee,paw)
+    if leg.paw:isValid() and validPoint(paw) then
+        leg.paw:setPos(paw)
+        leg.paw:setAngles(aim)
+        if not leg.start and not leg.tucked then
+            leg.cachedPaw,leg.cachedFoot,leg.cachedHip,leg.cachedYaw=paw,leg.foot,hip,aim.y
+            return paw
+        end
+    end
+end
+
+-- Sample the clamped paw, not the requested foothold. A deep floor may
+-- still be visible to the suspension while the foot hangs above it.
+local nextProbe,unsupportedAt,tripReported=0,nil,false
+local function supported(paw)
+    local hit=trace.line(paw+up*1.5,paw-up*4,blocksMotion,MASK.SOLID)
+    return hit.StartSolid or hit.AllSolid or (hit.Hit and not hit.HitSky and hit.HitNormal.z>0.5)
+end
+local function checkBalance(now,missing,mask,planted)
+    if missing<2 then
+        unsupportedAt=nil
+        if planted>=2 and missing==0 then tripReported=false end
+        return
+    end
+    unsupportedAt=unsupportedAt or now
+    if tripReported or now-unsupportedAt<0.06 or net.getBytesLeft()<32 then return end
+    net.start("bolt_trip")
+    net.writeUInt(mask,4)
+    net.send()
+    tripReported=true
+end
+local center,yaw,pitch,roll
+-- Bottom-align the artwork on one transparent quad so every line length
+-- uses the same mesh and the tail always stays just above the chassis.
+do
+    local target="bolt_dialogue"
+    local function paintBubble()
+        if not render.renderTargetExists(target) then render.createRenderTarget(target) end
+        if not bubble.material then
+            local mat=material.create("UnlitGeneric")
+            mat:setTextureRenderTarget("$basetexture",target)
+            mat:setInt("$translucent",1)
+            mat:setInt("$nocull",0)
+            mat:recompute()
+            bubble.material=mat
+        end
+        bubble.font=bubble.font or render.createFont("Arial",38,600,true)
+        render.setFont(bubble.font)
+        local lines,line,widest={},"",0
+        local function flush()
+            if line=="" then return end
+            local w=render.getTextSize(line)
+            widest=math.max(widest,w)
+            lines[#lines+1]=line
+            line=""
+        end
+        for word in bubble.line:gmatch("%S+") do
+            local candidate=line=="" and word or line.." "..word
+            if render.getTextSize(candidate)<=936 then
+                line=candidate
+            else
+                flush()
+                if render.getTextSize(word)<=936 then line=word
+                else
+                    -- Break an oversized word only between UTF-8 characters.
+                    local i=1
+                    while i<=#word do
+                        local j=i+1
+                        while j<=#word and word:byte(j)>=128 and word:byte(j)<192 do j=j+1 end
+                        local glyph=word:sub(i,j-1)
+                        if render.getTextSize(line..glyph)>936 then flush() end
+                        line=line..glyph
+                        i=j
+                    end
+                end
+            end
+        end
+        flush()
+        local width=math.max(120,widest+48)
+        local height=#lines*48+36
+        local top=966-height
+        bubble.height=(1024-top)*68/1024
+        render.selectRenderTarget(target)
+        render.clear(Color(0,0,0,0))
+        render.setColor(Color(255,255,255))
+        render.drawRoundedBox(24,512-width/2,top,width,height)
+        render.setMaterial()
+        render.drawPoly({{x=484,y=964},{x=540,y=964},{x=512,y=1010}})
+        render.setFont(bubble.font)
+        render.setColor(Color(25,30,40))
+        for i,s in ipairs(lines) do render.drawText(512,top+14+(i-1)*48,s,1) end
+        render.selectRenderTarget()
+    end
+    local function removeBubble()
+        if bubble.h and bubble.h:isValid() then bubble.h:remove() end
+        bubble.h=nil
+    end
+    local function failed()
+        bubble.untilTime,bubble.dirty=0,false
+        pcall(removeBubble)
+        if not bubble.warned then
+            bubble.warned=true
+            pcall(printConsole,"BOLT | Speech bubble unavailable. Check hologram, mesh, material and offscreen permissions.")
+        end
+    end
+    hook.add("renderoffscreen","bolt_bubble_paint",function()
+        if bubble.started then
+            local now=timer.curtime()
+            if now>=bubble.untilTime then setThinking(false) return end
+            if not center or camera.active or player():getPos():getDistanceSqr(center)>1000*1000 then return end
+            local frame=math.floor((now-bubble.started)/0.35)%3+1
+            if frame~=bubble.frame then
+                bubble.frame,bubble.line,bubble.dirty=frame,string.rep(".",frame),true
+            end
+        end
+        if not bubble.dirty or not ready then return end
+        bubble.dirty=false
+        if not pcall(paintBubble) then pcall(render.selectRenderTarget) failed() end
+    end)
+    local function followBubble()
+        if not center or not ready or not bubble.material or camera.active
+            or player():getPos():getDistanceSqr(center)>1000*1000 then
+            removeBubble()
+            return
+        end
+        if bubble.dirty then return end
+        local anchor=center+up*(defense>0 and 26 or 16)
+        -- An active defense mount needs three slots. Never take a slot
+        -- required to finish the mount or replace a missing limb.
+        local free=hologram.hologramsLeft()
+        if free<4 then
+            local required=0
+            for i=1,(defense>0 and 17 or 14) do
+                if not parts[i] or not parts[i]:isValid() then required=required+1 end
+            end
+            if free<required then removeBubble() return end
+            if free==required and not (bubble.h and bubble.h:isValid()) then return end
+        end
+        local delta=player():getEyePos()-anchor
+        if not validPoint(delta) then return end
+        local face=A(0,math.deg(math.atan2(delta.y,delta.x)),0)
+        if not bubble.h or not bubble.h:isValid() then
+            if not hologram.canSpawn() then return end
+            if not bubble.mesh then
+                -- +X faces the viewer. +Y is their right, with clockwise
+                -- winding from the visible side and an outward lighting normal.
+                local function vertex(y,z,u,v)
+                    return {pos=V(0,y,z),normal=V(1,0,0),u=u,v=v}
+                end
+                local a,b=vertex(-34,68,0,0),vertex(34,68,1,0)
+                local c,d=vertex(34,0,1,1),vertex(-34,0,0,1)
+                bubble.mesh=mesh.createFromTable({a,b,c,a,c,d})
+            end
+            local h=hologram.create(anchor,face,"models/hunter/blocks/cube025x025x025.mdl",V(1,1,1))
+            bubble.h=h
+            h:setRenderBounds(V(-1,-34,0),V(1,34,68))
+            h:setMesh(bubble.mesh)
+            h:setMeshMaterial(bubble.material)
+        end
+        bubble.h:setPos(anchor)
+        bubble.h:setAngles(face)
+    end
+    hook.add("think","bolt_bubble_follow",function()
+        if not bubble.h and bubble.untilTime==0 then return end
+        local now=timer.curtime()
+        if bubble.untilTime==0 or (now>=bubble.untilTime and not voice.channel) then
+            bubble.untilTime=0
+            if bubble.h then pcall(removeBubble) end
+            return
+        end
+        if now<(bubble.next or 0) then return end
+        bubble.next=now+0.04
+        if not pcall(followBubble) then failed() end
+    end)
+    hook.add("removed","bolt_bubble_cleanup",function()
+        pcall(removeBubble)
+        if bubble.mesh then bubble.mesh:destroy() end
+    end)
+end
+local last,swap,group,retry=timer.curtime(),0,1,0
+local warned=false
+local function warn(msg)
+    if warned then return end
+    warned=true
+    pcall(printConsole,"BOLT | "..string.sub(tostring(msg),1,140))
+end
+local inspectAt=0
+local weaponRetry,drawPitch,drawYaw=0,nil,nil
+local function dismount()
+    for i=15,17 do
+        if parts[i] and parts[i]:isValid() then parts[i]:remove() end
+        parts[i]=nil
+    end
+    drawPitch,drawYaw=nil,nil
+end
+local function poseWeapon(origin,a,now,k)
+    if defense==0 or not weaponAngle then
+        if parts[15] or parts[16] or parts[17] then dismount() end
+        return
+    end
+    if builtWeapon~=weaponId then
+        dismount()
+        for i=8,7,-1 do
+            if models[i] then models[i]:destroy() models[i]=nil end
+        end
+        builtWeapon=weaponId
+    end
+    -- Build on demand without using any extra holograms in unarmed mode.
+    for i=1,3 do
+        if not models[5+i] then
+            verts={}
+            weaponBuilders[weaponId][i]()
+            models[5+i]=mesh.createFromTable(verts)
+            verts={}
+            return
+        end
+    end
+    for i=1,3 do
+        local h=parts[14+i]
+        if not h or not h:isValid() then
+            if hologram.hologramsLeft()<1 then error("Defense needs 3 more free holograms") end
+            part(14+i,5+i)
+        end
+    end
+    local elapsed=now-firedAt
+    local blend=elapsed<0.1 and 1 or k
+    drawPitch=drawPitch or weaponAngle.p
+    drawYaw=drawYaw or weaponAngle.y
+    drawPitch=drawPitch+wrap(weaponAngle.p-drawPitch)*blend
+    drawYaw=wrap(drawYaw+wrap(weaponAngle.y-drawYaw)*blend)
+    local kick=math.exp(-elapsed*(weaponId==2 and 25 or 13))*weapons[weaponId].kick/19
+    local stroke=math.sin(math.pi*math.max(0,math.min(1,(elapsed-0.23)/0.34)))^2
+    if weaponId==2 then stroke=math.exp(-elapsed*32)*0.45 end
+    local angle=A(drawPitch-9*kick,drawYaw,0)
+    local axis=angle:getForward()
+    local pivot=origin+a:getUp()*mountHeight-axis*(3.5*kick)
+    parts[15]:setPos(origin)
+    parts[15]:setAngles(a)
+    parts[16]:setPos(pivot)
+    parts[16]:setAngles(angle)
+    parts[17]:setPos(pivot-axis*(3.8*stroke))
+    parts[17]:setAngles(angle)
+end
+local limbKeys={"upper","lower","paw"}
+local function inspectParts(now)
+    inspectAt=now+0.25
+    for slot=1,14 do
+        local h=parts[slot]
+        local index=(slot-2)%3+1
+        local id=slot==14 and 5 or (slot==1 and 1 or index+1)
+        if not h:isValid() then
+            -- Repair a single slot at a time. Never destroy the shared
+            -- meshes or stop animating surviving parts while waiting.
+            if hologram.hologramsLeft()<1 or not hasPermission("mesh") then return end
+            local ok,replacement=pcall(part,slot,id)
+            if not ok then
+                warn(replacement)
+                inspectAt=now+1
+                return
+            end
+            if slot==1 then body=replacement
+            elseif slot<=13 then
+                local leg=legs[math.floor((slot-2)/3)+1]
+                leg[limbKeys[index]]=replacement
+                leg.cachedPaw=nil
+            end
+            inspectAt=now
+            return
+        end
+    end
+end
+hook.add("think","bolt_pose",function()
+    local now=timer.curtime()
+    if not goal or now<retry then return end
+    if not ready then
+        if hologram.hologramsLeft()<14 or not hasPermission("hologram.create")
+            or not hasPermission("mesh") or not hasPermission("material.create") then
+            warn("Needs 14 free holograms and hologram, mesh and material permissions.")
+            retry=now+2
+            return
+        end
+        local ok,err=pcall(build)
+        if not ok then
+            warn(err)
+            clean()
+            retry=now+5
+        end
+        if not ready then return end
+    end
+    local dt=now-last
+    checkBudget(now)
+    if dt<(busy and 0.048 or (velocity<1 and defense==0 and 0.04 or 0.025)) then return end
+    last=now
+    if now>=inspectAt then inspectParts(now) end
+    chassis=hullIndex>0 and entity(hullIndex) or nil
+    if pairExpiry>0 and (now>=pairExpiry or not chassis) then
+        excluded,pairExpiry={},0
+    end
+    local reset=not center or dt>0.35 or center:getDistanceSqr(goal)>80*80
+    if reset then
+        center,yaw,pitch,roll=goal,orientation.y,orientation.p,orientation.r
+    end
+    local k=1-math.exp(-20*dt)
+    -- Step into a sideways or backward shove even while facing the owner.
+    local travel=goal-center
+    local lead=unit(V(travel.x,travel.y,0))*math.min(12,velocity*0.123)
+    center=center+(goal-center)*k
+    yaw=wrap(yaw+wrap(orientation.y-yaw)*k)
+    pitch=pitch+wrap(orientation.p-pitch)*k
+    roll=roll+wrap(orientation.r-roll)*k
+    local a=A(pitch,yaw,roll)
+    local origin=center
+    if hullIndex==0 and weaponAngle and now-firedAt<0.4 then
+        -- Simulated mode has no physics prop to absorb the impulse.
+        local age=now-firedAt
+        local recoil=age*38*math.exp(-age*14)*weapons[weaponId].kick/19
+        origin=center-weaponAngle:getForward()*(3*recoil)
+        local relative=math.rad(weaponAngle.y-yaw)
+        a=A(pitch-4*recoil*math.cos(relative),yaw,roll+4*recoil*math.sin(relative))
+    end
+    if body:isValid() then
+        body:setPos(origin)
+        body:setAngles(a)
+    end
+    local blend=1-math.exp(-8*dt)
+    headPan=headPan+((tucking and 0 or pan)-headPan)*blend
+    headTilt=headTilt+((tucking and 0 or tilt)-headTilt)*blend
+    local neck,face=localToWorld(V(21,0,1),A(headTilt,headPan,0),origin,a)
+    if state==7 then
+        camera.eye,camera.angle=neck+face:getForward()*4.6,face
+    else camera.eye=nil end
+    if parts[14]:isValid() then
+        parts[14]:setPos(neck)
+        parts[14]:setAngles(face)
+    end
+    updateLamp(now,origin)
+    if lampOn and now>=beamRetry then
+        local ok,err=pcall(aimBeam,neck,face)
+        if not ok then
+            removeBeam()
+            beamRetry=now+3
+            warn(err)
+        end
+    end
+    if now>=weaponRetry then
+        local ok,err=pcall(poseWeapon,origin,a,now,k)
+        if not ok then
+            warn(err)
+            dismount()
+            weaponRetry=now+2
+        end
+    end
+    local f,r=a:getForward(),a:getRight()
+    local aim=A(0,yaw,0)
+    local dir=aim:getForward()
+    if now>=swap then
+        group=3-group
+        swap=now+0.185-velocity*0.00049
+    end
+    local sample=checkFeet and not tucking and not reset and state~=3
+    if not sample then unsupportedAt=nil end
+    sample=sample and now>=nextProbe
+    local missing,mask,planted=0,0,0
+    for i,c in ipairs(corners) do
+        local hip=origin+f*(14*c[1])+r*(12*c[2])
+        local paw=poseLeg(legs[i],hip,tucking and f or dir,tucking and a or aim,now,(i<=2)==(group==1),reset,lead,a:getUp())
+        if sample and paw then
+            planted=planted+1
+            if not supported(paw) then missing,mask=missing+1,mask+2^(i-1) end
+        end
+    end
+    if sample then
+        nextProbe=now+0.03
+        checkBalance(now,missing,mask,planted)
+    end
+end)
